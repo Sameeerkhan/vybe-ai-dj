@@ -3,7 +3,7 @@ const CAMELOT = {
   'A minor':'8A','E minor':'9A','B minor':'10A','F♯ minor':'11A','C♯ minor':'12A','G♯ minor':'1A','D♯ minor':'2A','A♯ minor':'3A','F minor':'4A','C minor':'5A','G minor':'6A','D minor':'7A'
 };
 
-function keyCompatibility(a, b) {
+export function keyCompatibility(a, b) {
   if (!a || !b) return 0;
   const ca=CAMELOT[a], cb=CAMELOT[b];
   if (!ca || !cb) return 0;

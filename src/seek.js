@@ -1,6 +1,6 @@
 // Seek / fast-forward logic for the now-playing deck.
 // Pure helpers so the mix-point recompute after a seek is testable.
-import { fastMixPoint } from "./aiDj.js";
+import { fastMixPoint, smartMixDecision, normalizeMixMode } from "./aiDj.js";
 
 const finite = (v) => Number.isFinite(v) && v > 0;
 
@@ -29,13 +29,26 @@ export function endSeekTarget({ duration = 0, crossfadeSeconds = 8 } = {}) {
 // short for it, mirroring shouldFastMix). Full songs: at the
 // end-of-track crossfade window. Returns countdown + whether a mix is
 // already due at the new position.
-export function seekPlan({ elapsed = 0, duration = 0, bpm = null, fastMix = true, mixAfterSeconds = 45, crossfadeSeconds = 8 } = {}) {
+export function seekPlan({ elapsed = 0, duration = 0, bpm = null, fastMix = true, mixMode = null, mode = "Party", mood = null, mixAfterSeconds = 45, crossfadeSeconds = 8, trackId = "", setPosition = 0, previousStrategy = null, strategy = null } = {}) {
   const endMixAt = finite(duration) ? Math.max(0, duration - (crossfadeSeconds + 1)) : null;
-  if (fastMix) {
+  const resolvedMode = mixMode ? normalizeMixMode(mixMode) : (fastMix ? "quick" : "full");
+  if (resolvedMode === "smart") {
+    // Structural estimate only (no live energy at seek time); the brain
+    // may hold longer at a peak or mix earlier on an energy dip.
+    const d = smartMixDecision({ elapsed, duration, bpm, mode, mood, crossfadeSeconds, trackId, setPosition, previousStrategy, strategy });
+    return {
+      mixAt: d.mixAt, bars: d.barsPlayed, tooShort: false, mixMode: "smart",
+      state: d.state, reason: d.reason, strategy: d.strategy,
+      mixDue: d.due || (d.latest !== null && elapsed >= d.latest),
+      nextMixIn: d.nextMixIn
+    };
+  }
+  if (resolvedMode === "quick") {
     const point = fastMixPoint({ bpm, minSeconds: mixAfterSeconds });
     const tooShort = finite(duration) && duration - point.seconds < crossfadeSeconds + 2;
     if (!tooShort) {
       return {
+        mixMode: "quick",
         mixAt: point.seconds,
         bars: point.bars,
         tooShort: false,
@@ -44,12 +57,14 @@ export function seekPlan({ elapsed = 0, duration = 0, bpm = null, fastMix = true
       };
     }
     return {
+      mixMode: "quick",
       mixAt: endMixAt, bars: point.bars, tooShort: true,
       mixDue: endMixAt !== null && elapsed >= endMixAt,
       nextMixIn: endMixAt === null ? null : Math.max(0, Math.ceil(endMixAt - elapsed))
     };
   }
   return {
+    mixMode: "full",
     mixAt: endMixAt, bars: null, tooShort: false,
     mixDue: endMixAt !== null && elapsed >= endMixAt,
     nextMixIn: endMixAt === null ? null : Math.max(0, Math.ceil(endMixAt - elapsed))

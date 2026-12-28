@@ -45,3 +45,16 @@ test('seekPlan: full-songs mode counts down to end crossfade; short tracks too',
   assert.equal(short.mixAt, 43); // end crossfade instead of the 48s mix point
   assert.equal(short.nextMixIn, 3);
 });
+
+test('seekPlan smart mode: hook-window estimate, not the quick timer, not song end', () => {
+  const smart = seekPlan({ elapsed: 45, duration: 210, bpm: 124, mixMode: 'smart', mode: 'Party', crossfadeSeconds: 8 });
+  assert.equal(smart.mixMode, 'smart');
+  assert.equal(smart.mixDue, false);
+  assert.ok(smart.mixAt >= 50 && smart.mixAt <= 125); // varied smart window, in between — not 30s, not song end
+  assert.ok(smart.nextMixIn > 5);
+  const late = seekPlan({ elapsed: 190, duration: 210, bpm: 124, mixMode: 'smart', mode: 'Party', crossfadeSeconds: 8 });
+  assert.equal(late.mixDue, true); // seeked into outro zone -> mix now
+  const quick = seekPlan({ elapsed: 45, duration: 210, bpm: 124, mixMode: 'quick', mixAfterSeconds: 45, crossfadeSeconds: 8 });
+  assert.equal(quick.mixMode, 'quick');
+  assert.ok(quick.mixAt < 60);
+});

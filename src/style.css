@@ -51,3 +51,12 @@
 .seek-controls button:disabled{opacity:.4;cursor:not-allowed}
 .seek-controls .skip-to-mix{border-color:#ff7a45;color:#ffb37a;background:#2a1a12}
 .seek-hint{color:#6f7385;font:8px 'DM Mono';letter-spacing:.5px;margin-left:auto}
+
+/* Mix mode selector: Smart (default) / Quick / Full */
+.mix-mode{flex:none}
+.mix-mode button{padding:8px 10px;white-space:nowrap}
+.mix-mode-settings{margin:6px 0 4px}
+.settings-drawer input:disabled{opacity:.35}
+@media(max-width:580px){.transport{flex-wrap:wrap}.mix-mode{order:5;width:100%}.mix-mode button{flex:1}}
+
+.mix-mode-desc{display:flex;flex-direction:column;gap:3px;margin:6px 0 2px;font-size:9px;color:#777b8c}.mix-mode-desc span.on{color:#d4b7ff;font-weight:700}
