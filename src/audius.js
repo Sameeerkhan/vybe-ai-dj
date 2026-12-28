@@ -6,10 +6,10 @@ const APP = "app_name=VYBE";
 
 // Map UI selections to Audius search queries.
 export const GENRE_QUERIES = {
-  "Bollywood": ["bollywood remix", "bollywood mashup"],
-  "Punjabi": ["punjabi remix", "punjabi mashup"],
-  "EDM": ["edm festival", "big room edm"],
-  "House": ["house music"],
+  "Bollywood": ["bollywood remix", "bollywood mashup", "bollywood dj", "hindi dj remix", "bollywood party", "desi remix"],
+  "Punjabi": ["punjabi remix", "punjabi mashup", "punjabi dj", "bhangra remix", "punjabi club"],
+  "EDM": ["edm festival", "big room edm", "festival drop", "edm party", "mainstage edm"],
+  "House": ["house music", "house remix", "club house"],
   "Deep House": ["deep house"],
   "Tech House": ["tech house"],
   "Progressive House": ["progressive house"],
@@ -17,14 +17,14 @@ export const GENRE_QUERIES = {
   "Hip-Hop": ["hip hop"],
   "R&B": ["rnb"],
   "Afrobeat": ["afrobeat"],
-  "Commercial Pop": ["pop remix", "top 40 pop"],
-  "Retro Bollywood": ["old bollywood remix", "retro hindi remix"],
+  "Commercial Pop": ["pop remix", "top 40 pop", "pop hits", "dance pop remix"],
+  "Retro Bollywood": ["old bollywood remix", "retro hindi remix", "90s bollywood remix", "old hindi dj"],
   "Sufi": ["sufi remix", "sufi house"],
   "Desi Fusion": ["desi fusion", "indian fusion electronic"],
   "International Hits": ["pop hits remix", "dance hits"]
 };
 export const LANG_QUERIES = {
-  "Hindi": ["hindi remix", "bollywood"],
+  "Hindi": ["hindi remix", "bollywood", "hindi dj", "hindi mashup"],
   "English": ["english pop remix"],
   "Punjabi": ["punjabi"],
   "Urdu": ["urdu remix", "ghazal remix"],
@@ -56,8 +56,8 @@ export function buildQueries({ djId, genres = [], langs = [], mood, mode, brief 
   const queries = [];
   const add = (list) => (list || []).forEach(q => { if (!queries.includes(q)) queries.push(q); });
   add(DJ_QUERIES[djId]);
-  genres.slice(0, 3).forEach(g => add((GENRE_QUERIES[g] || [g.toLowerCase()]).slice(0, 1)));
-  langs.slice(0, 2).forEach(l => add((LANG_QUERIES[l] || []).slice(0, 1)));
+  genres.slice(0, 3).forEach(g => add((GENRE_QUERIES[g] || [g.toLowerCase()]).slice(0, 3)));
+  langs.slice(0, 2).forEach(l => add((LANG_QUERIES[l] || []).slice(0, 2)));
   add(MOOD_QUERIES[mood]);
   if (mode === "Festival") add(["festival edm"]);
   if (mode === "Chill") add(["chill deep house"]);
@@ -66,7 +66,7 @@ export function buildQueries({ djId, genres = [], langs = [], mood, mode, brief 
   if (words.includes("bollywood") || words.includes("hindi")) add(["bollywood remix"]);
   if (words.includes("2000")) add(["2000s bollywood remix"]);
   if (words.includes("wedding") || words.includes("sangeet")) add(["sangeet remix"]);
-  return queries.slice(0, 6);
+  return queries.slice(0, 10);
 }
 
 // Audius musical_key e.g. "G flat minor" -> "F♯ minor" for Camelot lookup.
@@ -100,6 +100,7 @@ export function normalizeTrack(t, sourceQuery = "") {
     duration: t.duration || 0,
     artwork: t.artwork?.["480x480"] || t.artwork?.["150x150"] || null,
     playCount: t.play_count || 0,
+    source: "Audius",
     sourceQuery,
     url: `${BASE}/tracks/${t.id}/stream?${APP}`
   };
@@ -124,8 +125,8 @@ async function fetchJson(url, signal) {
   return res.json();
 }
 
-export async function searchAudius(query, limit = 15, signal) {
-  const data = await fetchJson(`${BASE}/tracks/search?query=${encodeURIComponent(query)}&limit=${limit}&${APP}`, signal);
+export async function searchAudius(query, limit = 50, signal, offset = 0) {
+  const data = await fetchJson(`${BASE}/tracks/search?query=${encodeURIComponent(query)}&limit=${limit}&offset=${offset}&${APP}`, signal);
   return (data.data || []).map(t => normalizeTrack(t, query)).filter(Boolean);
 }
 

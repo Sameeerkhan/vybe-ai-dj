@@ -60,3 +60,4 @@
 @media(max-width:580px){.transport{flex-wrap:wrap}.mix-mode{order:5;width:100%}.mix-mode button{flex:1}}
 
 .mix-mode-desc{display:flex;flex-direction:column;gap:3px;margin:6px 0 2px;font-size:9px;color:#777b8c}.mix-mode-desc span.on{color:#d4b7ff;font-weight:700}
+.source-badge{display:inline-block;padding:1px 6px;border:1px solid currentColor;border-radius:999px;font-size:9px;letter-spacing:.08em;opacity:.75;vertical-align:1px}

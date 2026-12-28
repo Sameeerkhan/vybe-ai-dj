@@ -6,7 +6,7 @@ test('buildQueries maps DJ, genre, language and mood to searches', () => {
   const q = buildQueries({ djId:'desi', genres:['Bollywood','Punjabi'], langs:['Hindi'], mood:'High energy', mode:'Party', brief:'punjabi bangers' });
   assert.ok(q.some(x=>x.includes('bollywood')));
   assert.ok(q.some(x=>x.includes('punjabi')));
-  assert.ok(q.length<=6);
+  assert.ok(q.length<=10); assert.ok(q.length>6);
 });
 
 test('normalizeTrack builds stream URL and metadata', () => {

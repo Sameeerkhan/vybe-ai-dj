@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { sourceTracks, searchAudius } from "./audius.js";
+import { sourceTracks, searchAllSources } from "./sources.js";
 import { insertNext, appendToQueue, isInSet, pickReasoning } from "./queueOps.js";
 import { pickNextTrack, planCrossfade, shouldFastMix, planFastTransition, smartMixDecision, planSmartTransition, defaultMixMode } from "./aiDj.js";
 import { clampSeekTarget, endSeekTarget, seekPlan } from "./seek.js";
@@ -383,11 +383,11 @@ export default function App() {
     try {
       const found = await sourceTracks({ djId:selectedDj, genres, langs, mood, mode, brief });
       setTracks(found);
-      setStatus(`${found.length} tracks sourced from Audius · ${dj.name}`);
+      setStatus(`${found.length} tracks sourced (Audius · HearThis · Archive) · ${dj.name}`);
       return found;
     } catch(e) {
-      setStatus("Could not reach Audius — check your connection and retry.");
-      notify("Audius sourcing failed. Try Generate again.");
+      setStatus("Could not reach music sources — check your connection and retry.");
+      notify("Sourcing failed. Try Generate again.");
       return [];
     } finally { setLoading(false); }
   }
@@ -403,7 +403,7 @@ export default function App() {
     const ctrl=new AbortController();
     const timer=setTimeout(async()=>{
       try{
-        const found=await searchAudius(q,12,ctrl.signal);
+        const found=await searchAllSources(q,ctrl.signal);
         setFavResults(found); setFavError(""); setFavSearched(true);
       }catch(e){
         if(e.name!=="AbortError"){setFavResults([]);setFavSearched(true);
@@ -464,7 +464,7 @@ export default function App() {
     const targetCount = Math.max(1, Math.min(ordered.length, Math.ceil(Number(duration)*60/Math.max(60,avgSeconds))));
     const chosen = ordered.slice(0,targetCount);
     setQueue(chosen.map(t=>t.id));
-    setStatus(`${chosen.length} Audius tracks queued · ${dj.name} · ${mood} · ${mode}`);
+    setStatus(`${chosen.length} tracks queued · ${dj.name} · ${mood} · ${mode}`);
     notify(`Your ${mode.toLowerCase()} set is ready.`);
   }
   function startSet() {
@@ -671,17 +671,17 @@ export default function App() {
           <p>Tempo matching adjusts playback speed by up to ±6% using estimated BPM. This is not pitch-preserving time-stretching or a validated beat-grid sync. Use the conservative crossfade when estimates are uncertain.</p></div>}
         </div>
         <div className="library-panel">
-          <div className="panel-header"><div><span className="step">05</span><h2>Sourced for you · Audius</h2></div><span className="track-count">{tracks.length} TRACKS</span></div>
+          <div className="panel-header"><div><span className="step">05</span><h2>Sourced for you · Audius + HearThis + Archive</h2></div><span className="track-count">{tracks.length} TRACKS</span></div>
           <div className="fav-search">
             <div className="sc-heading"><span><Heart size={14}/> SEARCH YOUR FAVOURITE SONG</span><small>ADD LIVE · NO SIGNUP</small></div>
             <div className="search-box fav-input"><Search size={14}/><input value={favQuery} onChange={e=>setFavQuery(e.target.value)} placeholder="Song or artist name — e.g. Kesariya remix"/></div>
-            {favSearching&&<p className="fav-note">Searching Audius…</p>}
+            {favSearching&&<p className="fav-note">Searching Audius, HearThis & Archive…</p>}
             {favError&&<p className="fav-note fav-error">{favError}</p>}
-            {!favSearching&&favSearched&&!favError&&favResults.length===0&&<p className="fav-note">No matches on Audius — try adding "remix" or the artist name. Originals may only be on SoundCloud below.</p>}
+            {!favSearching&&favSearched&&!favError&&favResults.length===0&&<p className="fav-note">No matches — try adding "remix" or the artist name. Originals may only be on SoundCloud below.</p>}
             <div className="fav-results">
               {favResults.map(t=>{const inSet=isInSet(queue,active,t.id);return <div className="track-row fav-row" key={t.id}>
                 {t.artwork&&<img className="track-art" src={t.artwork} alt="" loading="lazy"/>}
-                <div className="track-main"><b>{t.title}{inSet&&<span className="in-set-badge">IN SET</span>}</b><span>{t.artist} · {t.genre} · {t.bpm?`${t.bpm} BPM · ${t.key||"key —"}`:"BPM —"} · {fmtTime(t.duration)}</span></div>
+                <div className="track-main"><b>{t.title}{inSet&&<span className="in-set-badge">IN SET</span>}</b><span>{t.artist} · {t.genre} · {t.bpm?`${t.bpm} BPM · ${t.key||"key —"}`:"BPM —"} · {fmtTime(t.duration)} <span className="source-badge">{t.source||"Audius"}</span></span></div>
                 <div className="fav-actions">
                   <button onClick={()=>favMixNow(t)} title="AI mixes into this song right now"><Zap size={12}/> MIX NOW</button>
                   <button onClick={()=>favPlayNext(t)} title="Play right after the current song"><PlayCircle size={12}/> PLAY NEXT</button>
@@ -695,7 +695,7 @@ export default function App() {
           <div className="track-list">
             {filteredTracks.length===0?<div className="empty-state"><Disc3 size={27}/><p>{loading?"Sourcing tracks…":"No tracks yet."}</p><span>Pick a DJ, genres and mood, then generate your set.</span></div>:filteredTracks.map(t=><div className={`track-row ${active===t.id?"current-track":""}`} key={t.id}>
               {t.artwork&&<img className="track-art" src={t.artwork} alt="" loading="lazy"/>}<button className="track-play" onClick={()=>playTrack(t)}>{active===t.id&&playing?<Pause size={14}/>:<Play size={14}/>}</button>
-              <div className="track-main"><b>{t.title}</b><span>{t.artist} · {t.genre} · {t.bpm?`${t.bpm} BPM · ${t.key||"key —"}`:"BPM —"} · {fmtTime(t.duration)}</span></div>
+              <div className="track-main"><b>{t.title}</b><span>{t.artist} · {t.genre} · {t.bpm?`${t.bpm} BPM · ${t.key||"key —"}`:"BPM —"} · {fmtTime(t.duration)} <span className="source-badge">{t.source||"Audius"}</span></span></div>
               <button className="add-queue" onClick={()=>addToQueue(t)} title="Add to queue"><Plus size={16}/></button>
             </div>)}
           </div>
@@ -704,7 +704,7 @@ export default function App() {
         </div>
       </section>
 
-      <section className="source-note"><Info size={15}/><p><b>No uploads needed.</b> Tracks are streamed from the open Audius catalogue (independent artists, remixes and mashups — not original Bollywood/Hollywood masters) and the official SoundCloud player. BPM/key come from Audius analysis metadata; tempo matching is approximate (±6% playback-rate, not pitch-preserving beat-grid sync).</p></section>
+      <section className="source-note"><Info size={15}/><p><b>No uploads needed.</b> Tracks are streamed from open catalogues — Audius, HearThis and Internet Archive (remixes, mashups, independent and old recordings — more songs, but not current Bollywood/Hollywood masters) — and the official SoundCloud player. BPM/key come from source metadata where available (Archive tracks show BPM —); tempo matching is approximate (±6% playback-rate, not pitch-preserving beat-grid sync).</p></section>
     </main>
     <footer><div className="brand footer-brand"><div className="brand-mark"><AudioLines size={17}/></div><span>VYBE<span className="brand-dot">.</span></span></div><span>MAKE EVERY MOMENT SOUND BETTER.</span><span>PROTOTYPE · NOT A DJ-GRADE MIX ENGINE YET</span></footer>
     {toast&&<div className="toast"><Check size={15}/>{toast}</div>}
