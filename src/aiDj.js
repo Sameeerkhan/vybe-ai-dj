@@ -68,8 +68,17 @@ export function scoreCandidate(candidate, current, context = {}) {
     score += gap <= 4 ? 3 : -gap * (mixMode === "smart" ? 0.55 : 0.35);
   }
   if (current?.key && candidate.key) {
-    if (candidate.key === current.key) score += 3; // harmonic match
-    else if (keyCompatibility(current.key, candidate.key) > 0) score += 1.5; // Camelot-compatible
+    // Harmonic mixing is a hard-ish factor: same/Camelot keys win,
+    // known clashes are punished so they only win on huge other merits.
+    if (candidate.key === current.key) score += 6;
+    else if (keyCompatibility(current.key, candidate.key) > 0) score += 4.5;
+    else score -= 5;
+  }
+  // Crowd feedback: hot crowd -> bigger/recognisable next; cold -> anthem rescue.
+  if (context.crowdHeat !== undefined && context.crowdHeat !== null) {
+    const heat = context.crowdHeat;
+    if (heat >= 72) score += recognisableScore(candidate) * 1.6 + trackEnergyLevel(candidate, mode) * 3;
+    else if (heat <= 38) score += recognisableScore(candidate) * 2.4 + trackEnergyLevel(candidate, mode) * 5;
   }
   const hay = `${candidate.title} ${candidate.genre} ${candidate.sourceQuery || ""}`.toLowerCase();
   genres.forEach(g => { if (hay.includes(g.toLowerCase().split(" ")[0])) score += 2; });
@@ -106,8 +115,10 @@ export function explainPick(next, current, context = {}) {
       : next.bpm < current.bpm - 3 ? `easing energy ${current.bpm}→${next.bpm} BPM`
       : `matching ${current.bpm}→${next.bpm} BPM`);
   } else if (next.bpm) bits.push(`targeting ~${target} BPM for ${context.mode || "Party"} mode`);
-  if (current?.key && next.key === current.key) bits.push(`same key (${next.key})`);
-  else if (current?.key && next.key && keyCompatibility(current.key, next.key) > 0) bits.push(`compatible key (${next.key})`);
+  if (current?.key && next.key === current.key) bits.push(`same key ${next.key} ✓ harmonic match`);
+  else if (current?.key && next.key && keyCompatibility(current.key, next.key) > 0) bits.push(`Camelot match ${current.key} → ${next.key} ✓`);
+  if (context.crowdHeat >= 72) bits.push("crowd hot 🔥, going bigger");
+  else if (context.crowdHeat !== undefined && context.crowdHeat !== null && context.crowdHeat <= 38) bits.push("crowd cooling 😐, anthem rescue");
   if (current?.language && next.language === current.language) bits.push(`same ${next.language} vibe`);
   if (recognisableScore(next) > 0 && !context.lastWasRecognisable) bits.push("recognisable hook for the crowd");
   if (context.mood) bits.push(`${context.mood.toLowerCase()} mood`);
@@ -418,9 +429,10 @@ export function smartMixDecision({
   elapsed = 0, duration = 0, bpm = null, mode = "Party", mood = null,
   crossfadeSeconds = 8, energySamples = [], nextBpm = null,
   trackId = "", setPosition = 0, previousStrategy = null, strategy = null,
-  brief = null
+  brief = null, crowdHeat = null
 } = {}) {
   const p = { ...(SMART_PARAMS[mode] ?? SMART_PARAMS.Party) };
+  if (crowdHeat !== null && crowdHeat !== undefined) { const sh = crowdHeat>=72?{e:14,t:18,l:22,r:16}:crowdHeat<=38?{e:-18,t:-22,l:-18,r:-14}:{e:0,t:0,l:0,r:0}; p.earliest+=sh.e; p.target+=sh.t; p.latest+=sh.l; p.rescueAfter+=sh.r; }
   // Brief patience: "starts slow / chill / romantic" lets tracks breathe;
   // "full power / fast" keeps moves snappy.
   if (brief?.patience === "patient") { p.earliest += 18; p.target += 24; p.latest += 30; p.rescueAfter += 12; }

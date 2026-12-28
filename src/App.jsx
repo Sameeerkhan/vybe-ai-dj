@@ -6,6 +6,10 @@ import { clampSeekTarget, endSeekTarget, seekPlan } from "./seek.js";
 import { cuePoint, playedElapsed, effectiveDuration } from "./cue.js";
 import { sequenceTracks } from "./setSequencer.js";
 import { parseBrief, applyBriefToSelection } from "./brief.js";
+import YouTubeDj from "./YouTubeDj.jsx";
+import FxPad from "./FxPad.jsx";
+import { applyCrowdFeedback, crowdState, pickShout, mashupEligible, loopRollPlan,
+  requestSlotIndex, requestReason, isRomantic } from "./crowd.js";
 import {
   AudioLines, Play, Pause, SkipForward, SkipBack, Search, SlidersHorizontal,
   Sparkles, Headphones, Radio, Music2, Volume2, Waves, Disc3, Heart, Plus, X,
@@ -72,6 +76,15 @@ export default function App() {
   const [soundCloudInput,setSoundCloudInput] = useState("https://soundcloud.com/aarush-ram/sets/bollywood-party-hits-party");
   const [soundCloudEmbed,setSoundCloudEmbed] = useState("");
   const [showSettings,setShowSettings] = useState(false);
+  const [sourceMode,setSourceMode] = useState("remix"); // remix | youtube
+  const [ytOpened,setYtOpened] = useState(false);
+  const [aiEffects,setAiEffects] = useState(true);
+  const [crowdHeat,setCrowdHeat] = useState(55);
+  const [voiceShouts,setVoiceShouts] = useState(true);
+  const [shoutFreq,setShoutFreq] = useState(35);
+  const [mashupMode,setMashupMode] = useState(true);
+  const [loopRoll,setLoopRoll] = useState(false);
+  const [requestedIds,setRequestedIds] = useState([]);
   const [toast,setToast] = useState("");
   const [aiReason,setAiReason] = useState("AI brain ready — generate a set and I will mix it hands-free.");
   const playedRef = useRef([]);
@@ -112,6 +125,36 @@ export default function App() {
 
   const briefParsed = useMemo(()=>parseBrief(brief),[brief]);
   const briefRef = useRef(briefParsed);
+  const crowdRef = useRef(55); useEffect(()=>{crowdRef.current=crowdHeat},[crowdHeat]);
+  const lastShoutRef = useRef(null);
+  const romantic = isRomantic({ mood, brief: briefParsed, mode });
+  const romanticRef = useRef(false); useEffect(()=>{romanticRef.current=romantic},[romantic]);
+  function crowdFeedback(kind) {
+    setCrowdHeat(h => { const next = applyCrowdFeedback(h, kind); crowdRef.current = next; return next; });
+    setAiReason(kind === "hot"
+      ? "AI: crowd is hot 🔥 — holding the peak longer, next one goes bigger."
+      : "AI: crowd cooling 😐 — mixing sooner into a bigger anthem.");
+  }
+  function maybeShout(track) {
+    if (romanticRef.current) return; // no shouts over slow romantic
+    const line = pickShout({ trackId: track?.id || "", setPosition: playedRef.current.length,
+      frequency: shoutFreq / 100, enabled: voiceShouts, previousShout: lastShoutRef.current });
+    if (!line || !window.speechSynthesis) return;
+    lastShoutRef.current = line;
+    try {
+      const u = new SpeechSynthesisUtterance(line);
+      u.rate = 1.05; u.pitch = 1.1; u.volume = 0.9;
+      const master = nodesRef.current.master;
+      if (master && ctxRef.current) { // duck music under the shout
+        const now = ctxRef.current.currentTime, base = volume / 100;
+        master.gain.cancelScheduledValues(now);
+        master.gain.setValueAtTime(base, now);
+        master.gain.linearRampToValueAtTime(base * 0.45, now + 0.15);
+        master.gain.linearRampToValueAtTime(base, now + 1.6);
+      }
+      window.speechSynthesis.speak(u);
+    } catch {}
+  }
   useEffect(()=>{briefRef.current=briefParsed},[briefParsed]);
   const dj = DJS.find(d=>d.id===selectedDj) || DJS[0];
   const current = tracks.find(t=>t.id===active) || null;
@@ -245,7 +288,8 @@ export default function App() {
   // DJ instead of starting from 0:00 (Full Songs mode cues the top).
   function cueFor(track, { setPosition = playedRef.current.length, previousCueStrategy = lastCueStrategyRef.current } = {}) {
     return cuePoint({ track, mixMode: mixModeRef.current, mode: modeRef.current, mood: moodRef.current,
-      brief: briefRef.current, setPosition, previousCueStrategy });
+      brief: briefRef.current, setPosition, previousCueStrategy,
+      strategy: romanticRef.current ? "gentle-start" : null });
   }
   // Seek an incoming (idle) deck to its cue point and wait until it is
   // actually there. Streams that cannot seek fall back to the top.
@@ -380,6 +424,22 @@ export default function App() {
     if (!(pre.trackId===next.id && pre.deck===targetDeck && target.dataset.trackId===next.id)) {
       target.dataset.trackId=next.id; target.src=next.url; target.load();
     }
+    maybeShout(next);
+    const mash = mashupEligible(activeTrack, next, { enabled: mashupMode && !romanticRef.current });
+    if (loopRoll && !romanticRef.current && mixKind !== "full") {
+      const roll = loopRollPlan({ bpm: activeTrack?.bpm });
+      if (roll) { setAiReason(roll.reason);
+        const segStart = live.currentTime;
+        for (const loop of roll.loops) {
+          const endAt = performance.now() + loop.seconds * 1000;
+          while (performance.now() < endAt) {
+            if (live.currentTime > segStart + loop.seconds) { try { live.currentTime = segStart; } catch {} }
+            await new Promise(r => setTimeout(r, 30));
+          }
+          try { live.currentTime = segStart; } catch {}
+        }
+      }
+    }
     const cueResult=await cueIncoming(target,cue.seconds);
     const cueSeconds=cueResult.seconds;
     const barsPlayed=activeTrack?.bpm?Math.floor(playedElapsed(live.currentTime,cueOffsetRef.current)/(60/activeTrack.bpm)/4):null;
@@ -400,6 +460,17 @@ export default function App() {
       targetGain.gain.cancelScheduledValues(now); oldGain.gain.cancelScheduledValues(now);
       targetGain.gain.setValueAtTime(0,now); targetGain.gain.linearRampToValueAtTime(1,now+dur);
       oldGain.gain.setValueAtTime(1,now); oldGain.gain.linearRampToValueAtTime(0,now+dur);
+      if (mash.ok) { // hook layered over beat: both decks stay audible mid-blend, EQ-ish split
+        targetGain.gain.setValueAtTime(0.85, now + dur * 0.35);
+        targetGain.gain.linearRampToValueAtTime(1, now + dur);
+        oldGain.gain.setValueAtTime(0.8, now + dur * 0.65);
+        oldGain.gain.linearRampToValueAtTime(0, now + dur);
+        const outF = activeDeck==="A"?n.filterA:n.filterB;
+        if (outF) { outF.frequency.cancelScheduledValues(now);
+          outF.frequency.setValueAtTime(900, now + dur * 0.2);
+          outF.frequency.setValueAtTime(900, now + dur * 0.8); }
+        setAiReason(`AI: mashup layer — ${mash.reason}.`);
+      }
       if(plan.echoOut){ // AI echo-out + reverb tail + filter sweep, visible in FX panel
         n.wet.gain.cancelScheduledValues(now); n.wet.gain.setValueAtTime(Math.max(n.wet.gain.value,.32),now);
         n.wet.gain.linearRampToValueAtTime(echoRef.current/100*.42,now+dur+1.5);
@@ -442,7 +513,7 @@ export default function App() {
       }
       if(autoMix && !fadeStartedRef.current && queueRef.current.length && mixModeRef.current==="smart") {
         const nextTrack=tracksRef.current.find(t=>t.id===queueRef.current[0]);
-        const decision=recordSmartDecision(curTrack, smartMixDecision({elapsed:played,duration:effDuration,bpm:curTrack?.bpm,mode:modeRef.current,mood:moodRef.current,crossfadeSeconds:crossfade,energySamples:energyRef.current.trackId===curTrack?.id?energyRef.current.samples:[],nextBpm:nextTrack?.bpm,...smartContext(curTrack), brief: briefRef.current}));
+        const decision=recordSmartDecision(curTrack, smartMixDecision({elapsed:played,duration:effDuration,bpm:curTrack?.bpm,mode:modeRef.current,mood:moodRef.current,crossfadeSeconds:crossfade,energySamples:energyRef.current.trackId===curTrack?.id?energyRef.current.samples:[],nextBpm:nextTrack?.bpm,...smartContext(curTrack), brief: briefRef.current, crowdHeat: crowdRef.current}));
         if(decision.due) { startAutoFade("smart"); return; }
       }
       const remaining=liveDuration-live.currentTime;
@@ -514,6 +585,16 @@ export default function App() {
     setAiReason(pickReasoning("add",track,current));
     notify(`Added "${track.title}" to your set`);
   }
+  function favRequest(track){
+    mergeTrack(track);
+    if(track.id===activeRef.current){notify("That song is already playing.");return;}
+    const q=queueRef.current.filter(id=>id!==track.id);
+    const idx=requestSlotIndex({heat:crowdRef.current,queueLength:q.length});
+    q.splice(idx,0,track.id); applyQueue(q);
+    setRequestedIds(old=>old.includes(track.id)?old:[...old,track.id]);
+    setAiReason(requestReason(crowdRef.current));
+    notify(`Request queued: "${track.title}"`);
+  }
   function favMixNow(track){
     mergeTrack(track);
     if(track.id===activeRef.current){notify("That song is already playing.");return;}
@@ -539,7 +620,7 @@ export default function App() {
     while (ordered.length < Math.min(top.length, targetGuess + 4)) {
       const prev = ordered[ordered.length-1];
       const pick = pickNextTrack(top, cursor, { mode: eff.mode, mood: eff.mood, genres: eff.genres, langs: eff.langs, mixMode, brief: briefParsed, playedIds: ordered.map(t=>t.id), recentArtists: ordered.slice(-2).map(t=>t.artist), progress: ordered.length/Math.max(1,targetGuess),
-        previousWasLowEnergy: !!prev && (prev.bpm||120) < 108, lastWasRecognisable: !!prev && /mashup|remix|retro|classic/i.test(`${prev.title} ${prev.sourceQuery||""}`) });
+        crowdHeat, previousWasLowEnergy: !!prev && (prev.bpm||120) < 108, lastWasRecognisable: !!prev && /mashup|remix|retro|classic/i.test(`${prev.title} ${prev.sourceQuery||""}`) });
       if (!pick) break;
       ordered.push(pick.track); cursor = pick.track;
       if (ordered.length === 2) setAiReason(pick.reasoning);
@@ -557,6 +638,30 @@ export default function App() {
     if(!queue.length){if(current){playTrack(current);return;}generateSet();return;}
     const [id,...rest]=queue; setQueue(rest);
     const t=tracks.find(x=>x.id===id); if(t)playTrack(t);
+  }
+  // Manual FX pad volume effects over the live remix deck gains.
+  function manualVolumeEffect(type, seconds) {
+    const n=nodesRef.current; if(!ctxRef.current || !playing) return;
+    const gain=n.activeDeck==="A"?n.gainA:n.gainB; if(!gain) return;
+    const now=ctxRef.current.currentTime;
+    gain.gain.cancelScheduledValues(now);
+    if(type==="stutter"){
+      const steps=8, step=seconds/steps;
+      for(let i=0;i<steps;i++) gain.gain.setValueAtTime(i%2?0.08:1, now+i*step);
+      gain.gain.setValueAtTime(1, now+seconds);
+    } else if(type==="duck"){
+      gain.gain.setValueAtTime(1,now);
+      gain.gain.linearRampToValueAtTime(0.35,now+seconds/2);
+      gain.gain.linearRampToValueAtTime(1,now+seconds);
+    }
+  }
+  function switchSource(next) {
+    if(next===sourceMode) return;
+    if(next==="youtube"){ if(playing) stopAll(); setYtOpened(true); }
+    setSourceMode(next);
+    setAiReason(next==="youtube"
+      ? "AI: YouTube DJ page — tell me the occasion (haldi, mehendi, sangeet…), I pick the songs and mix them."
+      : "AI: Remix Library mode — full beatmatch, EQ and echo on open-catalogue tracks.");
   }
   function loadSoundCloud() {
     try {
@@ -601,7 +706,7 @@ export default function App() {
       let mixState=null, mixReason="";
       if(mixModeRef.current==="smart" && curTrack) {
         const nextTrack=tracksRef.current.find(t=>t.id===queueRef.current[0]);
-        const decision=recordSmartDecision(curTrack, smartMixDecision({elapsed:played,duration:effDuration,bpm,mode:modeRef.current,mood:moodRef.current,crossfadeSeconds:crossfadeRef.current,energySamples:er.trackId===curTrack.id?er.samples:[],nextBpm:nextTrack?.bpm,...smartContext(curTrack), brief: briefRef.current}));
+        const decision=recordSmartDecision(curTrack, smartMixDecision({elapsed:played,duration:effDuration,bpm,mode:modeRef.current,mood:moodRef.current,crossfadeSeconds:crossfadeRef.current,energySamples:er.trackId===curTrack.id?er.samples:[],nextBpm:nextTrack?.bpm,...smartContext(curTrack), brief: briefRef.current, crowdHeat: crowdRef.current}));
         mixState=decision.strategyLabel||decision.state; mixReason=decision.reason;
         plan={...plan,nextMixIn:decision.nextMixIn};
         if(playing && queueRef.current.length && !tr && smartStateRef.current!==`${decision.strategy}:${decision.state}`) {
@@ -640,6 +745,13 @@ export default function App() {
     </header>
 
     <main className="main-wrap">
+      <nav className="app-tabs" role="tablist" aria-label="DJ pages">
+        <button role="tab" aria-selected={sourceMode==="remix"} className={sourceMode==="remix"?"active":""} onClick={()=>switchSource("remix")}>
+          <b>🎧 AI DJ</b><small>Remix Library · Audius · HearThis · Archive — full AI mixing</small></button>
+        <button role="tab" aria-selected={sourceMode==="youtube"} className={sourceMode==="youtube"?"active":""} onClick={()=>switchSource("youtube")}>
+          <b>▶ YouTube DJ</b><small>Tell the occasion — AI picks original songs & mixes</small></button>
+      </nav>
+      <div style={{display:sourceMode==="remix"?"block":"none"}}>
       <section className="hero">
         <div className="hero-copy">
           <div className="eyebrow"><Sparkles size={13}/> YOUR SOUND. YOUR DJ. YOUR RULES.</div>
@@ -686,7 +798,32 @@ export default function App() {
         <div className="prompt-bottom"><span>Example: “Shuru slow phir full party, 90s Bollywood wedding set, no sad songs, 1 hour.” Brief overrides Shape your sound.</span><button className="primary-btn" onClick={generateSet}><Sparkles size={16}/> GENERATE MY SET</button></div>
       </section>
 
-      <section className="studio-grid">
+      <section className="crowd-bar">
+        <span className="crowd-label">CROWD</span>
+        <button onClick={()=>crowdFeedback("hot")} title="Crowd is loving it — hold the peak, go bigger">🔥 HOT</button>
+        <span className="crowd-meter"><i style={{width:`${crowdHeat}%`}}/></span>
+        <b>{crowdHeat}% · {crowdState(crowdHeat).toUpperCase()}{romantic?" · ROMANTIC MODE 🌙":""}</b>
+        <button onClick={()=>crowdFeedback("cold")} title="Crowd is cooling — mix sooner into an anthem">😐 COLD</button>
+      </section>
+      </div>
+      {ytOpened&&<section className="yt-section" style={{display:sourceMode==="youtube"?"block":"none"}}>
+        <YouTubeDj active={sourceMode==="youtube"} mixMode={mixMode} mixAfter={mixAfter}
+          crossfade={crossfade} mode={mode} mood={mood} brief={briefParsed} volume={volume}
+          autoMix={autoMix} effectsEnabled={aiEffects} notify={notify} onReason={setAiReason}
+          crowdHeat={crowdHeat} voiceShouts={voiceShouts} shoutFreq={shoutFreq}
+          mashupMode={mashupMode} loopRoll={loopRoll} romantic={romantic}/>
+        <div className="ai-reason"><Sparkles size={13}/> {aiReason}</div>
+        <div className="transport yt-mode-controls">
+          <div className="segmented mix-mode" role="group" aria-label="Mix mode">
+            <button className={mixMode==="smart"?"active":""} onClick={()=>setMixMode("smart")}>SMART MIX</button>
+            <button className={mixMode==="quick"?"active":""} onClick={()=>setMixMode("quick")}>QUICK MIX ~{mixAfter}s</button>
+            <button className={mixMode==="full"?"active":""} onClick={()=>setMixMode("full")}>FULL SONGS</button>
+          </div>
+          <button className={`auto-btn ${autoMix?"active":""}`} onClick={()=>setAutoMix(!autoMix)}><Waves size={14}/> AUTO MIX {autoMix?"ON":"OFF"}</button>
+          <button className={`auto-btn ${aiEffects?"active":""}`} onClick={()=>setAiEffects(!aiEffects)}><Sparkles size={14}/> AI EFFECTS {aiEffects?"ON":"OFF"}</button>
+        </div>
+      </section>}
+      <section className="studio-grid" style={{display:sourceMode==="remix"?"grid":"none"}}>
         <div className="console-panel">
           <div className="panel-header"><div><span className="step">04</span><h2>Live DJ console</h2></div><span className={`status-pill ${playing?"is-live":""}`}><i/>{playing?"PLAYING":"STANDBY"}</span></div>
           <div className="deck-area">
@@ -745,7 +882,7 @@ export default function App() {
               <span className={beatSync?"on":""}>BEAT SYNC {beatSync?"ON":"OFF"}</span>
               <span className="on">{mixMode==="smart"?`SMART MIX${fxLive.mixState?` · ${fxLive.mixState.replace(/-/g," ").toUpperCase()}`:""}`:mixMode==="quick"?`QUICK MIX ~${mixAfter}s`:"FULL SONGS"}</span>
             </div>
-          </div><div className="console-footer"><span><span className="tiny-dot"/> {status}</span><button onClick={()=>setShowSettings(!showSettings)}><SlidersHorizontal size={14}/> MIX SETTINGS</button></div>
+          </div><FxPad onVolumeEffect={manualVolumeEffect} onTrigger={(pad)=>setAiReason(`AI: you fired ${pad.label} — nice.`)}/><div className="console-footer"><span><span className="tiny-dot"/> {status}</span><button onClick={()=>setShowSettings(!showSettings)}><SlidersHorizontal size={14}/> MIX SETTINGS</button></div>
           {showSettings&&<div className="settings-drawer"><div className="drawer-head">MIX SETTINGS <button onClick={()=>setShowSettings(false)}><X size={15}/></button></div><label>Crossfade duration <b>{crossfade}s</b><input type="range" min="2" max="16" value={crossfade} onChange={e=>setCrossfade(Number(e.target.value))}/></label>
           <label>Mix mode</label>
           <div className="segmented mix-mode-settings">
@@ -760,6 +897,11 @@ export default function App() {
           </div>
           <p>{mixMode==="smart"?"Smart Mix (default, ultra-smart): like a real DJ, it varies the move every track — sometimes the hook lands fully, sometimes a pre-hook twist, an early-chorus switch, or riding the second drop. Never the same move twice in a row, never a fixed timer, never waiting for the song to end. Incoming tracks are cued mid-song at their hook/drop, not from 0:00.":mixMode==="quick"?"Quick Mix: mixes every fixed interval below (~30s), aligned to an 8-bar phrase. Incoming tracks are cued mid-song at their hook/drop, not from 0:00.":"Full Songs: each track plays through from the very top, mixing at the end."}</p>
           <label>Quick mix: mix to next song after <b>~{mixAfter}s</b><input type="range" min="20" max="90" step="5" value={mixAfter} disabled={mixMode!=="quick"} onChange={e=>setMixAfter(Number(e.target.value))}/></label>
+          <label className="fx-toggle"><span>AI transition effects (riser/whoosh/impact/stutter/duck)</span><input type="checkbox" checked={aiEffects} onChange={e=>setAiEffects(e.target.checked)}/></label>
+          <label className="fx-toggle"><span>Voice DJ shouts (off in romantic mode)</span><input type="checkbox" checked={voiceShouts} onChange={e=>setVoiceShouts(e.target.checked)}/></label>
+          <label>Shout frequency <b>{shoutFreq}%</b><input type="range" min="0" max="80" step="5" value={shoutFreq} onChange={e=>setShoutFreq(Number(e.target.value))}/></label>
+          <label className="fx-toggle"><span>Mashup layering (hook over beat when BPM/key fit)</span><input type="checkbox" checked={mashupMode} onChange={e=>setMashupMode(e.target.checked)}/></label>
+          <label className="fx-toggle"><span>Loop roll before transitions</span><input type="checkbox" checked={loopRoll} onChange={e=>setLoopRoll(e.target.checked)}/></label>
           <label className="fx-toggle"><span>Approximate tempo matching</span><input type="checkbox" checked={beatSync} onChange={e=>setBeatSync(e.target.checked)}/></label>
           <label>Bass <b>{bass-50>0?"+":""}{bass-50}</b><input type="range" min="0" max="100" value={bass} onChange={e=>{setBass(Number(e.target.value));updateFx("bass",Number(e.target.value));}}/></label>
           <label>Treble <b>{treble-50>0?"+":""}{treble-50}</b><input type="range" min="0" max="100" value={treble} onChange={e=>{setTreble(Number(e.target.value));updateFx("treble",Number(e.target.value));}}/></label>
@@ -779,11 +921,12 @@ export default function App() {
             <div className="fav-results">
               {favResults.map(t=>{const inSet=isInSet(queue,active,t.id);return <div className="track-row fav-row" key={t.id}>
                 {t.artwork&&<img className="track-art" src={t.artwork} alt="" loading="lazy"/>}
-                <div className="track-main"><b>{t.title}{inSet&&<span className="in-set-badge">IN SET</span>}</b><span>{t.artist} · {t.genre} · {t.bpm?`${t.bpm} BPM · ${t.key||"key —"}`:"BPM —"} · {fmtTime(t.duration)} <span className="source-badge">{t.source||"Audius"}</span>{mixMode!=="full"&&<span className="source-badge cue-badge" title="AI will cue this track mid-song at its hook/drop when mixing in">CUE {fmtTime(cuePoint({track:t,mixMode,mode,mood,brief:briefParsed,setPosition:playedRef.current.length+queue.length,previousCueStrategy:lastCueStrategy}).seconds)}</span>}</span></div>
+                <div className="track-main"><b>{t.title}{inSet&&<span className="in-set-badge">IN SET</span>}{requestedIds.includes(t.id)&&<span className="in-set-badge">REQUEST</span>}</b><span>{t.artist} · {t.genre} · {t.bpm?`${t.bpm} BPM · ${t.key||"key —"}`:"BPM —"} · {fmtTime(t.duration)} <span className="source-badge">{t.source||"Audius"}</span>{mixMode!=="full"&&<span className="source-badge cue-badge" title="AI will cue this track mid-song at its hook/drop when mixing in">CUE {fmtTime(cuePoint({track:t,mixMode,mode,mood,brief:briefParsed,setPosition:playedRef.current.length+queue.length,previousCueStrategy:lastCueStrategy}).seconds)}</span>}</span></div>
                 <div className="fav-actions">
                   <button onClick={()=>favMixNow(t)} title="AI mixes into this song right now"><Zap size={12}/> MIX NOW</button>
                   <button onClick={()=>favPlayNext(t)} title="Play right after the current song"><PlayCircle size={12}/> PLAY NEXT</button>
                   <button onClick={()=>favAddToSet(t)} title="Append to the end of your set"><ListPlus size={12}/> ADD</button>
+                  <button onClick={()=>favRequest(t)} title="Request line — AI slots it at the right energy moment"><Heart size={12}/> REQUEST</button>
                 </div>
               </div>;})}
             </div>
@@ -797,12 +940,12 @@ export default function App() {
               <button className="add-queue" onClick={()=>addToQueue(t)} title="Add to queue"><Plus size={16}/></button>
             </div>)}
           </div>
-          <div className="queue-block"><div className="queue-title"><span><Repeat2 size={14}/> UP NEXT</span><b>{queue.length}</b></div>{queueTracks.slice(0,3).map((t,i)=><div className="queue-row" key={t.id}><span>{String(i+1).padStart(2,"0")}</span><span className="queue-title-text">{t.title}</span>{queueCues[i]?.seconds>0&&<span className="source-badge cue-badge" title={`AI cues this at its ${queueCues[i].label} when mixing in`}>CUE {fmtTime(queueCues[i].seconds)}</span>}</div>)}{queue.length>3&&<small>+ {queue.length-3} more tracks</small>}{!queue.length&&<small>Generate a set or add tracks to the queue.</small>}<button className="start-set-btn" onClick={startSet}><Play size={14} fill="currentColor"/> PLAY MY SET</button></div>
+          <div className="queue-block"><div className="queue-title"><span><Repeat2 size={14}/> UP NEXT</span><b>{queue.length}</b></div>{queueTracks.slice(0,3).map((t,i)=><div className="queue-row" key={t.id}><span>{String(i+1).padStart(2,"0")}</span><span className="queue-title-text">{t.title}</span>{requestedIds.includes(t.id)&&<span className="source-badge cue-badge">REQUEST</span>}{queueCues[i]?.seconds>0&&<span className="source-badge cue-badge" title={`AI cues this at its ${queueCues[i].label} when mixing in`}>CUE {fmtTime(queueCues[i].seconds)}</span>}</div>)}{queue.length>3&&<small>+ {queue.length-3} more tracks</small>}{!queue.length&&<small>Generate a set or add tracks to the queue.</small>}<button className="start-set-btn" onClick={startSet}><Play size={14} fill="currentColor"/> PLAY MY SET</button></div>
           <div className="soundcloud-box"><div className="sc-heading"><span><Radio size={14}/> SOUNDCLOUD PLAYER</span><small>OFFICIAL EMBED</small></div><div className="sc-input-row"><input value={soundCloudInput} onChange={e=>setSoundCloudInput(e.target.value)} placeholder="Paste a public SoundCloud track / playlist URL"/><button onClick={loadSoundCloud}>LOAD</button></div>{soundCloudEmbed?<iframe title="SoundCloud official player" width="100%" height="166" scrolling="no" frameBorder="0" allow="autoplay" src={soundCloudEmbed}/>:<p>Paste a public SoundCloud link to play it in the official embedded player. SoundCloud widget audio remains separate from the two-deck local mixing engine.</p>}</div>
         </div>
       </section>
 
-      <section className="source-note"><Info size={15}/><p><b>No uploads needed.</b> Tracks are streamed from open catalogues — Audius, HearThis and Internet Archive (remixes, mashups, independent and old recordings — more songs, but not current Bollywood/Hollywood masters) — and the official SoundCloud player. BPM/key come from source metadata where available (Archive tracks show BPM —); tempo matching is approximate (±6% playback-rate, not pitch-preserving beat-grid sync).</p></section>
+      <section className="source-note" style={{display:sourceMode==="remix"?"flex":"none"}}><Info size={15}/><p><b>No uploads needed.</b> Tracks are streamed from open catalogues — Audius, HearThis and Internet Archive (remixes, mashups, independent and old recordings — more songs, but not current Bollywood/Hollywood masters) — and the official SoundCloud player. BPM/key come from source metadata where available (Archive tracks show BPM —); tempo matching is approximate (±6% playback-rate, not pitch-preserving beat-grid sync).</p></section>
     </main>
     <footer><div className="brand footer-brand"><div className="brand-mark"><AudioLines size={17}/></div><span>VYBE<span className="brand-dot">.</span></span></div><span>MAKE EVERY MOMENT SOUND BETTER.</span><span>PROTOTYPE · NOT A DJ-GRADE MIX ENGINE YET</span></footer>
     {toast&&<div className="toast"><Check size={15}/>{toast}</div>}

@@ -64,7 +64,7 @@ const OCCASIONS = [
     re:/\b(road trip|long drive|drive|driving|safar|highway)\b/,
     queries:["road trip hindi remix","drive playlist bollywood"], terms:["drive","road","safar"] },
   { id:"romantic", label:"Romantic date", mood:"Romantic", mode:"Chill",
-    re:/\b(romantic date|date night|romantic|pyaar bhare|love songs|ishq)\b/,
+    re:/\b(romantic date|date night|romantic|pyaar bhare|love songs|ishq|slow songs|slow romantic|purane gaane|purane romantic|old romantic|soft songs|slow gaane)\b/,
     queries:["romantic hindi remix","romantic bollywood mashup"], terms:["romantic","love","pyaar","ishq"] },
   { id:"breakup", label:"Breakup / sad", mood:"Nostalgic", mode:"Chill",
     re:/\b(breakup|break up|sad songs|dard bhare|bewafa|heartbreak|rona|udaas)\b/,
