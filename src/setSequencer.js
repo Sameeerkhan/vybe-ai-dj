@@ -34,7 +34,7 @@ export function sequenceTracks(input, mode='Party') {
       const confidence=(candidate.keyConfidence||0)>=0.35 && (prev.keyConfidence||0)>=0.35;
       const harmonic=confidence?keyCompatibility(prev.key,candidate.key):0;
       const directionPenalty=mode==='Chill' ? Math.max(0,energy(candidate)-energy(prev)-8)*0.45 : Math.max(0,energy(prev)-energy(candidate)-3)*1.15;
-      const score=bpmDelta*0.65 - harmonic - (candidate.genre===prev.genre?1.5:0) - (candidate.language===prev.language?0.5:0) + directionPenalty;
+      const score=bpmDelta*0.65 - harmonic - (candidate.genre===prev.genre?1.5:0) - (candidate.language===prev.language?0.5:0) - (candidate.fit||0)*0.35 + directionPenalty;
       if(score<bestScore){bestScore=score;bestIndex=i;}
     }
     result.push(remaining.splice(bestIndex,1)[0]);

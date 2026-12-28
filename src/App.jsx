@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { analyseBuffer, tempoRatio } from "./audioAnalysis.js";
+import { sourceTracks } from "./audius.js";
+import { pickNextTrack, planCrossfade } from "./aiDj.js";
 import { sequenceTracks } from "./setSequencer.js";
 import {
-  AudioLines, Play, Pause, SkipForward, SkipBack, Upload, Search, SlidersHorizontal,
+  AudioLines, Play, Pause, SkipForward, SkipBack, Search, SlidersHorizontal,
   Sparkles, Headphones, Radio, Music2, Volume2, Waves, Disc3, Heart, Plus, X,
   ChevronDown, Shuffle, Repeat2, Settings2, Clock3, Languages, Zap, Check, Info
 } from "lucide-react";
@@ -48,19 +49,20 @@ export default function App() {
   const [echo,setEcho] = useState(0);
   const [volume,setVolume] = useState(82);
   const [progress,setProgress] = useState(0);
-  const [status,setStatus] = useState("Ready for your music");
+  const [status,setStatus] = useState("Sourcing tracks from Audius…");
   const [loading,setLoading] = useState(false);
   const [search,setSearch] = useState("");
-  const [soundCloudInput,setSoundCloudInput] = useState("");
+  const [soundCloudInput,setSoundCloudInput] = useState("https://soundcloud.com/aarush-ram/sets/bollywood-party-hits-party");
   const [soundCloudEmbed,setSoundCloudEmbed] = useState("");
   const [showSettings,setShowSettings] = useState(false);
   const [toast,setToast] = useState("");
+  const [aiReason,setAiReason] = useState("AI brain ready — generate a set and I will mix it hands-free.");
+  const playedRef = useRef([]);
   const audioRef = useRef(null);
   const nextAudioRef = useRef(null);
   const ctxRef = useRef(null);
   const nodesRef = useRef({});
-  const urlsRef = useRef([]);
-  const fadeTimer = useRef(null);
+    const fadeTimer = useRef(null);
   const activeRef = useRef(active);
   const queueRef = useRef(queue);
   const tracksRef = useRef(tracks);
@@ -69,7 +71,8 @@ export default function App() {
   useEffect(()=>{activeRef.current=active},[active]);
   useEffect(()=>{queueRef.current=queue},[queue]);
   useEffect(()=>{tracksRef.current=tracks},[tracks]);
-  useEffect(()=>()=>{urlsRef.current.forEach(URL.revokeObjectURL); if(fadeTimer.current)clearInterval(fadeTimer.current);},[]);
+  useEffect(()=>()=>{if(fadeTimer.current)clearInterval(fadeTimer.current);},[]);
+  useEffect(()=>{loadTracks();},[]);
 
   const dj = DJS.find(d=>d.id===selectedDj) || DJS[0];
   const current = tracks.find(t=>t.id===active) || null;
@@ -134,7 +137,7 @@ export default function App() {
       targetGain.gain.setValueAtTime(1,ctxRef.current.currentTime);
       otherGain.gain.setValueAtTime(0,ctxRef.current.currentTime);
       await target.play();
-      setActive(track.id); setPlaying(true); setProgress(0); setStatus(`Now mixing · ${track.title}`);
+      playedRef.current=[...playedRef.current.filter(id=>id!==track.id),track.id]; setActive(track.id); setPlaying(true); setProgress(0); setStatus(`Now mixing · ${track.title}`);
       fadeStartedRef.current=false;
     } catch(e) { setStatus(e.message || "Could not start playback"); notify("Tap play again to allow audio playback."); }
   }
@@ -174,9 +177,11 @@ export default function App() {
     const oldGain=activeDeck==="A"?nodesRef.current.gainA:nodesRef.current.gainB;
     target.src=next.url; target.currentTime=0; target.load();
     const activeTrack=tracksRef.current.find(t=>t.id===activeRef.current);
-    target.playbackRate=beatSync && (activeTrack?.bpmConfidence||0)>=0.45 && (next.bpmConfidence||0)>=0.45 ? tempoRatio(activeTrack?.bpm,next.bpm) : 1;
+    const plan=planCrossfade(activeTrack,next,{baseSeconds:crossfade,mode});
+    setAiReason(plan.reasoning);
+    target.playbackRate=beatSync && (activeTrack?.bpmConfidence||0)>=0.45 && (next.bpmConfidence||0)>=0.45 ? plan.playbackRate : 1;
     target.play().then(()=>{
-      const now=ctxRef.current.currentTime, dur=Math.max(2,crossfade);
+      const now=ctxRef.current.currentTime, dur=plan.seconds;
       targetGain.gain.cancelScheduledValues(now); oldGain.gain.cancelScheduledValues(now);
       targetGain.gain.setValueAtTime(0,now); targetGain.gain.linearRampToValueAtTime(1,now+dur);
       oldGain.gain.setValueAtTime(1,now); oldGain.gain.linearRampToValueAtTime(0,now+dur);
@@ -210,49 +215,47 @@ export default function App() {
     return ()=>{a.removeEventListener("timeupdate",tick);nextAudioRef.current.removeEventListener("timeupdate",tick);a.removeEventListener("ended",onEnded);nextAudioRef.current.removeEventListener("ended",onEnded);};
   },[current,autoMix,crossfade]);
 
-  async function addFiles(fileList) {
-    const files=[...fileList].filter(f=>f.type.startsWith("audio/"));
-    if(!files.length){notify("Choose audio files such as MP3, WAV or M4A.");return;}
+  async function loadTracks() {
     setLoading(true);
-    const added=[];
-    for(const file of files){
-      const url=URL.createObjectURL(file); urlsRef.current.push(url);
-      const id=crypto.randomUUID();
-      const base=file.name.replace(/\.[^.]+$/,"").replace(/[_-]/g," ");
-      let analysis={bpm:null,bpmConfidence:0,key:null,keyConfidence:0}, duration=0;
-      try {
-        const Ctx=window.AudioContext||window.webkitAudioContext; const ctx=new Ctx();
-        const buffer=await ctx.decodeAudioData(await file.arrayBuffer());
-        analysis=analyseBuffer(buffer); duration=buffer.duration; await ctx.close();
-      } catch {}
-      added.push({id,title:base,artist:"Your library",genre:"Unclassified",language:"Unknown",...analysis,duration,url,fileName:file.name});
-    }
-    setTracks(old=>[...old,...added]);
-    setLoading(false); setStatus(`${added.length} track${added.length>1?"s":""} added to your library`);
-    notify(`Added ${added.length} track${added.length>1?"s":""}.`);
+    try {
+      const found = await sourceTracks({ djId:selectedDj, genres, langs, mood, mode, brief });
+      setTracks(found);
+      setStatus(`${found.length} tracks sourced from Audius · ${dj.name}`);
+      return found;
+    } catch(e) {
+      setStatus("Could not reach Audius — check your connection and retry.");
+      notify("Audius sourcing failed. Try Generate again.");
+      return [];
+    } finally { setLoading(false); }
   }
-  function updateTrack(id,field,value){setTracks(old=>old.map(t=>t.id===id?{...t,[field]:value}:t));}
   function addToQueue(track) {
     setQueue(old=>old.includes(track.id)?old:[...old,track.id]);
     notify(`Added "${track.title}" to queue`);
   }
-  function generateSet() {
-    if(!tracks.length){notify("Upload music first to generate your set.");return;}
-    const matching=tracks.filter(t=>
-      (genres.length===0 || genres.includes(t.genre) || t.genre==="Unclassified") &&
-      (langs.length===0 || langs.includes(t.language) || t.language==="Unknown")
-    );
-    const pool=matching.length?matching:tracks;
-    const ordered=sequenceTracks(pool,mode);
-    const avgSeconds=pool.reduce((sum,t)=>sum+(t.duration||210),0)/Math.max(1,pool.length);
-    const targetCount=Math.max(1,Math.min(ordered.length,Math.ceil(Number(duration)*60/Math.max(60,avgSeconds))));
-    const shuffled=ordered.slice(0,targetCount);
-    setQueue(shuffled.map(t=>t.id));
-    setBrief(brief.trim() || `A ${duration}-minute ${mode.toLowerCase()} set`);
-    setStatus(`${shuffled.length} local tracks queued · ${dj.name}`);
+  async function generateSet() {
+    const pool = await loadTracks();
+    if(!pool.length){notify("No tracks found for this selection — try other genres.");return;}
+    const top = pool.slice(0, 40);
+    // AI brain sequences the set: energy arc, BPM/key smoothness, no repeats, artist spacing.
+    const ordered = [];
+    let cursor = null;
+    const targetGuess = Math.max(1, Math.ceil(Number(duration)*60/210));
+    while (ordered.length < Math.min(top.length, targetGuess + 4)) {
+      const pick = pickNextTrack(top, cursor, { mode, mood, genres, langs, playedIds: ordered.map(t=>t.id), recentArtists: ordered.slice(-2).map(t=>t.artist), progress: ordered.length/Math.max(1,targetGuess) });
+      if (!pick) break;
+      ordered.push(pick.track); cursor = pick.track;
+      if (ordered.length === 2) setAiReason(pick.reasoning);
+    }
+    if (!ordered.length) ordered.push(...sequenceTracks(top, mode));
+    const avgSeconds = top.reduce((sum,t)=>sum+(t.duration||210),0)/Math.max(1,top.length);
+    const targetCount = Math.max(1, Math.min(ordered.length, Math.ceil(Number(duration)*60/Math.max(60,avgSeconds))));
+    const chosen = ordered.slice(0,targetCount);
+    setQueue(chosen.map(t=>t.id));
+    setStatus(`${chosen.length} Audius tracks queued · ${dj.name} · ${mood} · ${mode}`);
     notify(`Your ${mode.toLowerCase()} set is ready.`);
   }
   function startSet() {
+    setAutoMix(true); // AI mixes hands-free; user can toggle off anytime
     if(!queue.length){if(current){playTrack(current);return;}generateSet();return;}
     const [id,...rest]=queue; setQueue(rest);
     const t=tracks.find(x=>x.id===id); if(t)playTrack(t);
@@ -266,12 +269,12 @@ export default function App() {
       setSoundCloudEmbed(`https://w.soundcloud.com/player/?url=${encodeURIComponent(url.toString())}&color=%238d5be8&auto_play=false&hide_related=true&show_comments=false&show_user=true&show_reposts=false&show_teaser=true&visual=true`);
     } catch(e) { notify(e.message || "Enter a valid SoundCloud URL."); }
   }
-  function clearLibrary(){if(playing)stopAll(); urlsRef.current.forEach(URL.revokeObjectURL);urlsRef.current=[];setTracks([]);setQueue([]);setActive(null);notify("Library cleared.");}
+  function clearLibrary(){if(playing)stopAll();setQueue([]);setActive(null);notify("Queue cleared.");}
   const queueTracks=queue.map(id=>tracks.find(t=>t.id===id)).filter(Boolean);
 
   return <div className="app-shell">
-    <audio ref={audioRef} preload="metadata" />
-    <audio ref={nextAudioRef} preload="metadata" />
+    <audio ref={audioRef} preload="metadata" crossOrigin="anonymous" />
+    <audio ref={nextAudioRef} preload="metadata" crossOrigin="anonymous" />
     <header className="topbar">
       <div className="brand"><div className="brand-mark"><AudioLines size={21}/></div><span>VYBE<span className="brand-dot">.</span></span><small>AI DJ STUDIO</small></div>
       <div className="top-center"><span className="live-dot"/> PERSONAL DJ EXPERIENCE <span className="top-divider"/> BETA 01</div>
@@ -324,7 +327,7 @@ export default function App() {
           <div className="panel-header"><div><span className="step">04</span><h2>Live DJ console</h2></div><span className={`status-pill ${playing?"is-live":""}`}><i/>{playing?"PLAYING":"STANDBY"}</span></div>
           <div className="deck-area">
             <div className="deck-art"><div className="vinyl"><div className="vinyl-center"><AudioLines size={22}/></div></div><span className="deck-label">DECK A</span></div>
-            <div className="track-info"><span className="now-playing">NOW PLAYING</span><h3>{current?.title||"Your next great set"}</h3><p>{current?.artist||"Upload tracks to get started"}</p><div className="track-meta"><span><Zap size={12}/> {current?.bpm?`${current.bpm} BPM · ${current.key||"Key —"}`:"BPM —"}</span><span><Radio size={12}/> {dj.style}</span></div></div>
+            <div className="track-info"><span className="now-playing">NOW PLAYING</span><h3>{current?.title||"Your next great set"}</h3><p>{current?.artist||"Generate a set — tracks are sourced for you"}</p><div className="track-meta"><span><Zap size={12}/> {current?.bpm?`${current.bpm} BPM · ${current.key||"Key —"}`:"BPM —"}</span><span><Radio size={12}/> {dj.style}</span></div></div>
           </div>
           <div className="waveform"><div className="wave-label"><span>LIVE OUTPUT</span><span>{current?fmtTime((nodesRef.current.activeDeck==="A"?audioRef.current:nextAudioRef.current)?.currentTime||0):"0:00"} / {current?fmtTime((nodesRef.current.activeDeck==="A"?audioRef.current:nextAudioRef.current)?.duration||0):"0:00"}</span></div><div className="wave-bars">{Array.from({length:64},(_,i)=><i key={i} style={{height:`${12+Math.abs(Math.sin(i*2.4)*Math.cos(i*.41))*70}%`,opacity:i<progress/100*64?1:.35}}/>)}</div><div className="progress-line"><span style={{width:`${progress}%`}}/></div></div>
           <div className="transport">
@@ -335,7 +338,7 @@ export default function App() {
             <label className="volume-control"><Volume2 size={15}/><input type="range" min="0" max="100" value={volume} onChange={e=>setMasterVolume(Number(e.target.value))}/></label>
             <button className={`auto-btn ${autoMix?"active":""}`} onClick={()=>setAutoMix(!autoMix)}><Waves size={14}/> AUTO MIX {autoMix?"ON":"OFF"}</button>
           </div>
-          <div className="console-footer"><span><span className="tiny-dot"/> {status}</span><button onClick={()=>setShowSettings(!showSettings)}><SlidersHorizontal size={14}/> MIX SETTINGS</button></div>
+          <div className="ai-reason"><Sparkles size={13}/> {aiReason}</div><div className="console-footer"><span><span className="tiny-dot"/> {status}</span><button onClick={()=>setShowSettings(!showSettings)}><SlidersHorizontal size={14}/> MIX SETTINGS</button></div>
           {showSettings&&<div className="settings-drawer"><div className="drawer-head">MIX SETTINGS <button onClick={()=>setShowSettings(false)}><X size={15}/></button></div><label>Crossfade duration <b>{crossfade}s</b><input type="range" min="2" max="16" value={crossfade} onChange={e=>setCrossfade(Number(e.target.value))}/></label>
           <label className="fx-toggle"><span>Approximate tempo matching</span><input type="checkbox" checked={beatSync} onChange={e=>setBeatSync(e.target.checked)}/></label>
           <label>Bass <b>{bass-50>0?"+":""}{bass-50}</b><input type="range" min="0" max="100" value={bass} onChange={e=>{setBass(Number(e.target.value));updateFx("bass",Number(e.target.value));}}/></label>
@@ -345,15 +348,14 @@ export default function App() {
           <p>Tempo matching adjusts playback speed by up to ±6% using estimated BPM. This is not pitch-preserving time-stretching or a validated beat-grid sync. Use the conservative crossfade when estimates are uncertain.</p></div>}
         </div>
         <div className="library-panel">
-          <div className="panel-header"><div><span className="step">05</span><h2>Your music library</h2></div><span className="track-count">{tracks.length} TRACKS</span></div>
-          <label className="upload-zone"><input type="file" accept="audio/*" multiple onChange={e=>{addFiles(e.target.files);e.target.value="";}}/><Upload size={21}/><b>{loading?"ANALYSING AUDIO...":"DROP YOUR TRACKS HERE"}</b><span>or click to browse · MP3, WAV, M4A</span></label>
-          <div className="library-toolbar"><div className="search-box"><Search size={14}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search your tracks"/></div><button onClick={clearLibrary} className="text-btn">CLEAR</button></div>
+          <div className="panel-header"><div><span className="step">05</span><h2>Sourced for you · Audius</h2></div><span className="track-count">{tracks.length} TRACKS</span></div>
+          <button className="upload-zone" onClick={generateSet} disabled={loading}><Sparkles size={21}/><b>{loading?"SOURCING FROM AUDIUS...":"SOURCE TRACKS FOR MY SET"}</b><span>No uploads, no signup · open catalogue via Audius</span></button>
+          <div className="library-toolbar"><div className="search-box"><Search size={14}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search sourced tracks"/></div><button onClick={clearLibrary} className="text-btn">CLEAR QUEUE</button></div>
           <div className="track-list">
-            {filteredTracks.length===0?<div className="empty-state"><Disc3 size={27}/><p>No tracks yet.</p><span>Upload music you have rights to use.</span></div>:filteredTracks.map(t=><div className={`track-row ${active===t.id?"current-track":""}`} key={t.id}>
-              <button className="track-play" onClick={()=>playTrack(t)}>{active===t.id&&playing?<Pause size={14}/>:<Play size={14}/>}</button>
-              <div className="track-main"><b>{t.title}</b><span>{t.artist} · {t.bpm?`${t.bpm} BPM · ${t.key||"key —"}`:"BPM pending"}</span></div>
+            {filteredTracks.length===0?<div className="empty-state"><Disc3 size={27}/><p>{loading?"Sourcing tracks…":"No tracks yet."}</p><span>Pick a DJ, genres and mood, then generate your set.</span></div>:filteredTracks.map(t=><div className={`track-row ${active===t.id?"current-track":""}`} key={t.id}>
+              {t.artwork&&<img className="track-art" src={t.artwork} alt="" loading="lazy"/>}<button className="track-play" onClick={()=>playTrack(t)}>{active===t.id&&playing?<Pause size={14}/>:<Play size={14}/>}</button>
+              <div className="track-main"><b>{t.title}</b><span>{t.artist} · {t.genre} · {t.bpm?`${t.bpm} BPM · ${t.key||"key —"}`:"BPM —"} · {fmtTime(t.duration)}</span></div>
               <button className="add-queue" onClick={()=>addToQueue(t)} title="Add to queue"><Plus size={16}/></button>
-              <button className="track-edit" onClick={()=>{const g=prompt("Genre for this track:",t.genre);if(g!==null)updateTrack(t.id,"genre",g);const l=prompt("Language for this track:",t.language);if(l!==null)updateTrack(t.id,"language",l);}} title="Edit track tags"><Settings2 size={14}/></button>
             </div>)}
           </div>
           <div className="queue-block"><div className="queue-title"><span><Repeat2 size={14}/> UP NEXT</span><b>{queue.length}</b></div>{queueTracks.slice(0,3).map((t,i)=><div className="queue-row" key={t.id}><span>{String(i+1).padStart(2,"0")}</span>{t.title}</div>)}{queue.length>3&&<small>+ {queue.length-3} more tracks</small>}{!queue.length&&<small>Generate a set or add tracks to the queue.</small>}<button className="start-set-btn" onClick={startSet}><Play size={14} fill="currentColor"/> PLAY MY SET</button></div>
@@ -361,7 +363,7 @@ export default function App() {
         </div>
       </section>
 
-      <section className="source-note"><Info size={15}/><p><b>Music rights matter.</b> This MVP plays audio files selected by you in your browser. It does not scrape SoundCloud or bypass streaming restrictions. A SoundCloud connection should be added only through approved API/player capabilities and track-specific permissions.</p></section>
+      <section className="source-note"><Info size={15}/><p><b>No uploads needed.</b> Tracks are streamed from the open Audius catalogue (independent artists, remixes and mashups — not original Bollywood/Hollywood masters) and the official SoundCloud player. BPM/key come from Audius analysis metadata; tempo matching is approximate (±6% playback-rate, not pitch-preserving beat-grid sync).</p></section>
     </main>
     <footer><div className="brand footer-brand"><div className="brand-mark"><AudioLines size={17}/></div><span>VYBE<span className="brand-dot">.</span></span></div><span>MAKE EVERY MOMENT SOUND BETTER.</span><span>PROTOTYPE · NOT A DJ-GRADE MIX ENGINE YET</span></footer>
     {toast&&<div className="toast"><Check size={15}/>{toast}</div>}
