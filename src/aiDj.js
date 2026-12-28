@@ -10,6 +10,7 @@
 // matching (±6% playback rate) — no true hook/lyrics/drop detection.
 import { tempoRatio } from "./audioAnalysis.js";
 import { keyCompatibility } from "./setSequencer.js";
+import { briefArcBpm, briefTrackScore, passesBrief } from "./brief.js";
 
 const ENERGY_TARGET = { Chill: 105, Party: 124, Festival: 132 };
 const MOOD_BPM_BONUS = {
@@ -17,10 +18,13 @@ const MOOD_BPM_BONUS = {
   "Feel-good wedding": 2, "Romantic": -10, "Nostalgic": -4
 };
 
-export function targetBpm({ mode = "Party", mood, progress = 0 } = {}) {
+export function targetBpm({ mode = "Party", mood, progress = 0, brief = null } = {}) {
+  const base = (ENERGY_TARGET[mode] ?? 124) + (MOOD_BPM_BONUS[mood] ?? 0);
+  // A brief energy arc / explicit BPM overrides the default arc.
+  if (brief?.arc || brief?.targetBpm) return briefArcBpm(brief, progress, base);
   // Energy arc: start a little under target, peak mid-late set.
   const arc = progress < 0.2 ? -6 : progress > 0.8 ? -2 : 4;
-  return (ENERGY_TARGET[mode] ?? 124) + (MOOD_BPM_BONUS[mood] ?? 0) + arc;
+  return base + arc;
 }
 
 // Score a candidate as the next track after `current`.
@@ -52,10 +56,11 @@ export function trackEnergyLevel(track, mode = "Party") {
 
 export function scoreCandidate(candidate, current, context = {}) {
   const { mode = "Party", mood, genres = [], langs = [], playedIds = [], recentArtists = [], progress = 0,
-          mixMode = "smart", previousWasLowEnergy = false, lastWasRecognisable = false } = context;
+          mixMode = "smart", previousWasLowEnergy = false, lastWasRecognisable = false, brief = null } = context;
   if (playedIds.includes(candidate.id)) return -Infinity; // no repeats
-  let score = candidate.fit || 0;
-  const target = targetBpm({ mode, mood, progress });
+  if (brief && !passesBrief(candidate, brief)) return -Infinity; // explicit brief exclusion / only-X
+  let score = (candidate.fit || 0) + briefTrackScore(candidate, brief);
+  const target = targetBpm({ mode, mood, progress, brief });
   if (candidate.bpm) score -= Math.abs(candidate.bpm - target) * 0.25; // energy progression
   if (current?.bpm && candidate.bpm) {
     const gap = Math.abs(candidate.bpm - current.bpm);
@@ -106,6 +111,7 @@ export function explainPick(next, current, context = {}) {
   if (current?.language && next.language === current.language) bits.push(`same ${next.language} vibe`);
   if (recognisableScore(next) > 0 && !context.lastWasRecognisable) bits.push("recognisable hook for the crowd");
   if (context.mood) bits.push(`${context.mood.toLowerCase()} mood`);
+  if (context.brief?.summary) bits.push(`your brief (${context.brief.summary})`);
   return `AI: ${bits.join(", ") || "best fit for your selection"} — next: ${next.title}`;
 }
 
@@ -411,9 +417,14 @@ export function smartLine(kind, seed = 0) {
 export function smartMixDecision({
   elapsed = 0, duration = 0, bpm = null, mode = "Party", mood = null,
   crossfadeSeconds = 8, energySamples = [], nextBpm = null,
-  trackId = "", setPosition = 0, previousStrategy = null, strategy = null
+  trackId = "", setPosition = 0, previousStrategy = null, strategy = null,
+  brief = null
 } = {}) {
   const p = { ...(SMART_PARAMS[mode] ?? SMART_PARAMS.Party) };
+  // Brief patience: "starts slow / chill / romantic" lets tracks breathe;
+  // "full power / fast" keeps moves snappy.
+  if (brief?.patience === "patient") { p.earliest += 18; p.target += 24; p.latest += 30; p.rescueAfter += 12; }
+  if (brief?.patience === "snappy") { p.earliest = Math.max(35, p.earliest - 12); p.target = Math.max(48, p.target - 16); p.latest = Math.max(62, p.latest - 18); p.rescueAfter = Math.max(25, p.rescueAfter - 8); }
   if (mood === "Romantic" || mood === "Nostalgic") { p.earliest += 20; p.target += 25; p.latest += 30; p.rescueAfter += 15; }
   if (mood === "Feel-good wedding") { p.earliest += 5; p.target += 10; p.latest += 10; }
   if (mood === "High energy") { p.earliest -= 5; p.target -= 5; }

@@ -4,6 +4,7 @@ import { insertNext, appendToQueue, isInSet, pickReasoning } from "./queueOps.js
 import { pickNextTrack, planCrossfade, shouldFastMix, planFastTransition, smartMixDecision, planSmartTransition, defaultMixMode } from "./aiDj.js";
 import { clampSeekTarget, endSeekTarget, seekPlan } from "./seek.js";
 import { sequenceTracks } from "./setSequencer.js";
+import { parseBrief, applyBriefToSelection } from "./brief.js";
 import {
   AudioLines, Play, Pause, SkipForward, SkipBack, Search, SlidersHorizontal,
   Sparkles, Headphones, Radio, Music2, Volume2, Waves, Disc3, Heart, Plus, X,
@@ -103,6 +104,9 @@ export default function App() {
   useEffect(()=>()=>{if(fadeTimer.current)clearInterval(fadeTimer.current);},[]);
   useEffect(()=>{loadTracks();},[]);
 
+  const briefParsed = useMemo(()=>parseBrief(brief),[brief]);
+  const briefRef = useRef(briefParsed);
+  useEffect(()=>{briefRef.current=briefParsed},[briefParsed]);
   const dj = DJS.find(d=>d.id===selectedDj) || DJS[0];
   const current = tracks.find(t=>t.id===active) || null;
   const filteredTracks = useMemo(()=>tracks.filter(t=>
@@ -244,7 +248,7 @@ export default function App() {
     try { live.currentTime = target; } catch(e) { notify("This stream can't seek yet — try again in a moment."); return; }
     setScrub(null);
     energyRef.current={trackId:track.id,samples:[],lastSampleAt:0,lastElapsed:target}; smartStateRef.current=null;
-    const plan = seekPlan({ elapsed: target, duration, bpm: track.bpm, mixMode: mixModeRef.current, mode: modeRef.current, mood: moodRef.current, mixAfterSeconds: mixAfterRef.current, crossfadeSeconds: crossfadeRef.current, ...smartContext(track) });
+    const plan = seekPlan({ elapsed: target, duration, bpm: track.bpm, mixMode: mixModeRef.current, mode: modeRef.current, mood: moodRef.current, mixAfterSeconds: mixAfterRef.current, crossfadeSeconds: crossfadeRef.current, ...smartContext(track), brief: briefRef.current });
     setFxLive(f=>({...f,elapsed:target,trackDuration:duration,nextMixIn:playing?plan.nextMixIn:null,
       beat:track.bpm?Math.floor(target*track.bpm/60)%4:-1, barsPlayed:track.bpm?Math.floor(target*track.bpm/60/4):0}));
     const verb = target > before+1 ? "fast-forwarded" : target < before-1 ? "rewound" : "jumped";
@@ -362,7 +366,7 @@ export default function App() {
       }
       if(autoMix && !fadeStartedRef.current && queueRef.current.length && mixModeRef.current==="smart") {
         const nextTrack=tracksRef.current.find(t=>t.id===queueRef.current[0]);
-        const decision=recordSmartDecision(curTrack, smartMixDecision({elapsed:live.currentTime,duration:liveDuration,bpm:curTrack?.bpm,mode:modeRef.current,mood:moodRef.current,crossfadeSeconds:crossfade,energySamples:energyRef.current.trackId===curTrack?.id?energyRef.current.samples:[],nextBpm:nextTrack?.bpm,...smartContext(curTrack)}));
+        const decision=recordSmartDecision(curTrack, smartMixDecision({elapsed:live.currentTime,duration:liveDuration,bpm:curTrack?.bpm,mode:modeRef.current,mood:moodRef.current,crossfadeSeconds:crossfade,energySamples:energyRef.current.trackId===curTrack?.id?energyRef.current.samples:[],nextBpm:nextTrack?.bpm,...smartContext(curTrack), brief: briefRef.current}));
         if(decision.due) { startAutoFade("smart"); return; }
       }
       const remaining=liveDuration-live.currentTime;
@@ -381,9 +385,9 @@ export default function App() {
   async function loadTracks() {
     setLoading(true);
     try {
-      const found = await sourceTracks({ djId:selectedDj, genres, langs, mood, mode, brief });
+      const found = await sourceTracks({ djId:selectedDj, genres, langs, mood, mode, brief, briefParsed });
       setTracks(found);
-      setStatus(`${found.length} tracks sourced (Audius · HearThis · Archive) · ${dj.name}`);
+      setStatus(`${found.length} tracks sourced (Audius · HearThis · Archive) · ${dj.name}${briefParsed.summary?` · brief: ${briefParsed.summary}`:""}`);
       return found;
     } catch(e) {
       setStatus("Could not reach music sources — check your connection and retry.");
@@ -446,26 +450,31 @@ export default function App() {
   async function generateSet() {
     const pool = await loadTracks();
     if(!pool.length){notify("No tracks found for this selection — try other genres.");return;}
-    const top = pool.slice(0, 40);
-    // AI brain sequences the set: energy arc, BPM/key smoothness, no repeats, artist spacing.
+    const top = pool.slice(0, 60);
+    // Brief wins: its duration/mood/mode/genres override Shape-your-sound.
+    const eff = applyBriefToSelection({ genres, langs, mood, mode, duration }, briefParsed);
+    const setMinutes = eff.durationMinutes || Number(duration);
+    if (briefParsed.summary) setAiReason(`AI: got your brief — ${briefParsed.summary}. Building your set…`);
+    // AI brain sequences the set: brief energy arc, BPM/key smoothness, no repeats, artist spacing.
     const ordered = [];
     let cursor = null;
-    const targetGuess = Math.max(1, Math.ceil(Number(duration)*60/210));
-    while (ordered.length < Math.min(top.length, (mixMode==="quick"?Math.ceil(Number(duration)*60/Math.max(25,mixAfter)):mixMode==="smart"?Math.ceil(Number(duration)*60/95):targetGuess) + 4)) {
+    const perTrack = mixMode==="quick" ? Math.max(25,mixAfter) : mixMode==="smart" ? 95 : 210;
+    const targetGuess = Math.max(1, Math.ceil(setMinutes*60/perTrack));
+    while (ordered.length < Math.min(top.length, targetGuess + 4)) {
       const prev = ordered[ordered.length-1];
-      const pick = pickNextTrack(top, cursor, { mode, mood, genres, langs, mixMode, playedIds: ordered.map(t=>t.id), recentArtists: ordered.slice(-2).map(t=>t.artist), progress: ordered.length/Math.max(1,targetGuess),
+      const pick = pickNextTrack(top, cursor, { mode: eff.mode, mood: eff.mood, genres: eff.genres, langs: eff.langs, mixMode, brief: briefParsed, playedIds: ordered.map(t=>t.id), recentArtists: ordered.slice(-2).map(t=>t.artist), progress: ordered.length/Math.max(1,targetGuess),
         previousWasLowEnergy: !!prev && (prev.bpm||120) < 108, lastWasRecognisable: !!prev && /mashup|remix|retro|classic/i.test(`${prev.title} ${prev.sourceQuery||""}`) });
       if (!pick) break;
       ordered.push(pick.track); cursor = pick.track;
       if (ordered.length === 2) setAiReason(pick.reasoning);
     }
-    if (!ordered.length) ordered.push(...sequenceTracks(top, mode));
+    if (!ordered.length) ordered.push(...sequenceTracks(top, eff.mode, briefParsed));
     const avgSeconds = mixMode==="quick" ? mixAfter+crossfade : mixMode==="smart" ? 95 : top.reduce((sum,t)=>sum+(t.duration||210),0)/Math.max(1,top.length);
-    const targetCount = Math.max(1, Math.min(ordered.length, Math.ceil(Number(duration)*60/Math.max(60,avgSeconds))));
+    const targetCount = Math.max(1, Math.min(ordered.length, Math.ceil(setMinutes*60/Math.max(60,avgSeconds))));
     const chosen = ordered.slice(0,targetCount);
     setQueue(chosen.map(t=>t.id));
-    setStatus(`${chosen.length} tracks queued · ${dj.name} · ${mood} · ${mode}`);
-    notify(`Your ${mode.toLowerCase()} set is ready.`);
+    setStatus(`${chosen.length} tracks queued · ${dj.name} · ${eff.mood} · ${eff.mode}${briefParsed.summary?` · brief: ${briefParsed.summary}`:""}`);
+    notify(`Your ${eff.mode.toLowerCase()} set is ready${briefParsed.summary?` — ${briefParsed.summary}`:""}.`);
   }
   function startSet() {
     setAutoMix(true); // AI mixes hands-free; user can toggle off anytime
@@ -506,11 +515,11 @@ export default function App() {
           if(er.samples.length>500) er.samples.splice(0,er.samples.length-500); }
         er.lastElapsed=live.currentTime||0;
       }
-      let plan=seekPlan({elapsed:live.currentTime||0,duration:liveDuration,bpm,mixMode:mixModeRef.current,mode:modeRef.current,mood:moodRef.current,mixAfterSeconds:mixAfterRef.current,crossfadeSeconds:crossfadeRef.current,...smartContext(curTrack)});
+      let plan=seekPlan({elapsed:live.currentTime||0,duration:liveDuration,bpm,mixMode:mixModeRef.current,mode:modeRef.current,mood:moodRef.current,mixAfterSeconds:mixAfterRef.current,crossfadeSeconds:crossfadeRef.current,...smartContext(curTrack), brief: briefRef.current});
       let mixState=null, mixReason="";
       if(mixModeRef.current==="smart" && curTrack) {
         const nextTrack=tracksRef.current.find(t=>t.id===queueRef.current[0]);
-        const decision=recordSmartDecision(curTrack, smartMixDecision({elapsed:live.currentTime||0,duration:liveDuration,bpm,mode:modeRef.current,mood:moodRef.current,crossfadeSeconds:crossfadeRef.current,energySamples:er.trackId===curTrack.id?er.samples:[],nextBpm:nextTrack?.bpm,...smartContext(curTrack)}));
+        const decision=recordSmartDecision(curTrack, smartMixDecision({elapsed:live.currentTime||0,duration:liveDuration,bpm,mode:modeRef.current,mood:moodRef.current,crossfadeSeconds:crossfadeRef.current,energySamples:er.trackId===curTrack.id?er.samples:[],nextBpm:nextTrack?.bpm,...smartContext(curTrack), brief: briefRef.current}));
         mixState=decision.strategyLabel||decision.state; mixReason=decision.reason;
         plan={...plan,nextMixIn:decision.nextMixIn};
         if(playing && queueRef.current.length && !tr && smartStateRef.current!==`${decision.strategy}:${decision.state}`) {
@@ -585,8 +594,14 @@ export default function App() {
 
       <section className="prompt-section">
         <div className="prompt-head"><div><span className="step">03</span><h2>Tell your DJ what you want</h2></div><span className="ai-pill"><Sparkles size={12}/> SET BUILDER</span></div>
-        <textarea value={brief} onChange={e=>setBrief(e.target.value)} placeholder="Describe your perfect set..."/>
-        <div className="prompt-bottom"><span>Example: “Start with 2000s Bollywood, blend into Punjabi bangers, finish with festival EDM.”</span><button className="primary-btn" onClick={generateSet}><Sparkles size={16}/> GENERATE MY SET</button></div>
+        <textarea value={brief} onChange={e=>setBrief(e.target.value)} placeholder="Describe your perfect set — English ya Hinglish, jaise: shuru slow phir full party, sirf Punjabi, no sad songs"/>
+        <div className="brief-understood" aria-live="polite">
+          <span className="brief-understood-label"><Sparkles size={11}/> DJ UNDERSTOOD</span>
+          {briefParsed.chips.length
+            ? briefParsed.chips.map(c=><span className="brief-chip" key={c}>{c}</span>)
+            : <span className="brief-chip brief-chip-empty">Tell me the vibe — slow start, 90s, wedding, only Punjabi, no sad songs, 128 BPM, 1 hour…</span>}
+        </div>
+        <div className="prompt-bottom"><span>Example: “Shuru slow phir full party, 90s Bollywood wedding set, no sad songs, 1 hour.” Brief overrides Shape your sound.</span><button className="primary-btn" onClick={generateSet}><Sparkles size={16}/> GENERATE MY SET</button></div>
       </section>
 
       <section className="studio-grid">

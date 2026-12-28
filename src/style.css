@@ -61,3 +61,7 @@
 
 .mix-mode-desc{display:flex;flex-direction:column;gap:3px;margin:6px 0 2px;font-size:9px;color:#777b8c}.mix-mode-desc span.on{color:#d4b7ff;font-weight:700}
 .source-badge{display:inline-block;padding:1px 6px;border:1px solid currentColor;border-radius:999px;font-size:9px;letter-spacing:.08em;opacity:.75;vertical-align:1px}
+.brief-understood{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:10px}
+.brief-understood-label{display:inline-flex;align-items:center;gap:5px;font:700 9px 'DM Mono',monospace;letter-spacing:1px;color:#c59cff}
+.brief-chip{font-size:10px;color:#e7d7ff;border:1px solid #64468c;background:#332447;border-radius:999px;padding:4px 9px}
+.brief-chip-empty{color:#8b8fa2;border-color:#333044;background:#141724}

@@ -12,6 +12,7 @@
 // Honest catalogue note: remixes/mashups/independent/old recordings —
 // not current Bollywood/Hollywood master recordings.
 import { buildQueries, searchAudius, trendingAudius, fitScore } from "./audius.js";
+import { parseBrief, applyBriefToSelection, passesBrief } from "./brief.js";
 
 const usable = t => t && t.duration >= 60 && t.duration <= 900;
 
@@ -122,13 +123,21 @@ function dedupeRank(tracks, selection) {
     if (byId.has(t.id) || byTitle.has(titleKey)) return;
     byId.set(t.id, t); byTitle.set(titleKey, t);
   });
-  return [...byId.values()]
+  const parsed = selection.briefParsed || parseBrief(selection.brief || "");
+  const ranked = [...byId.values()]
     .map(t => ({ ...t, source: t.source || "Audius", fit: fitScore(t, selection) + (t.source === "HearThis" ? 0.5 : 0) }))
     .sort((a, b) => b.fit - a.fit);
+  // Explicit brief exclusions / "only X" are hard filters — unless they
+  // would empty the pool, in which case keep the best-ranked remainder
+  // rather than giving the user nothing.
+  const kept = ranked.filter(t => passesBrief(t, parsed));
+  return kept.length >= 8 ? kept : ranked;
 }
 
-export async function sourceTracks(selection) {
-  const queries = buildQueries(selection); // up to 10 broadened Audius queries
+export async function sourceTracks(rawSelection) {
+  const parsed = rawSelection.briefParsed || parseBrief(rawSelection.brief || "");
+  const selection = applyBriefToSelection(rawSelection, parsed); // brief wins
+  const queries = buildQueries(selection); // up to 10 broadened queries, brief first
   const jobs = [
     ...queries.map(q => searchAudius(q, 50)),
     // second Audius page for the two most relevant queries

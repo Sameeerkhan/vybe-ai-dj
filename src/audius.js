@@ -1,6 +1,7 @@
 // Audius public API sourcing — no signup, no API key.
 // Catalogue note: Audius hosts independent artists, remixes and mashups.
 // It does NOT carry original Bollywood/Hollywood master recordings.
+import { parseBrief, applyBriefToSelection, briefTrackScore } from "./brief.js";
 const BASE = "https://discoveryprovider.audius.co/v1";
 const APP = "app_name=VYBE";
 
@@ -52,20 +53,19 @@ export const DJ_QUERIES = {
   melodic: ["melodic techno", "melodic house"]
 };
 
-export function buildQueries({ djId, genres = [], langs = [], mood, mode, brief = "" }) {
+export function buildQueries(selection = {}) {
+  const parsed = selection.briefParsed || parseBrief(selection.brief || "");
+  // Explicit brief instructions win over Shape-your-sound selections.
+  const { djId, genres = [], langs = [], mood, mode } = applyBriefToSelection(selection, parsed);
   const queries = [];
   const add = (list) => (list || []).forEach(q => { if (!queries.includes(q)) queries.push(q); });
+  add(parsed.queries); // artist / occasion / era / only / more — first priority
   add(DJ_QUERIES[djId]);
   genres.slice(0, 3).forEach(g => add((GENRE_QUERIES[g] || [g.toLowerCase()]).slice(0, 3)));
   langs.slice(0, 2).forEach(l => add((LANG_QUERIES[l] || []).slice(0, 2)));
   add(MOOD_QUERIES[mood]);
   if (mode === "Festival") add(["festival edm"]);
   if (mode === "Chill") add(["chill deep house"]);
-  const words = brief.toLowerCase();
-  if (words.includes("punjabi")) add(["punjabi remix"]);
-  if (words.includes("bollywood") || words.includes("hindi")) add(["bollywood remix"]);
-  if (words.includes("2000")) add(["2000s bollywood remix"]);
-  if (words.includes("wedding") || words.includes("sangeet")) add(["sangeet remix"]);
   return queries.slice(0, 10);
 }
 
@@ -106,8 +106,10 @@ export function normalizeTrack(t, sourceQuery = "") {
   };
 }
 
-// Score how well a track fits the current DJ/genre/language/mood selection.
-export function fitScore(track, { genres = [], langs = [], mood } = {}) {
+// Score how well a track fits the current DJ/genre/language/mood selection,
+// plus whatever the Tell-your-DJ brief asked for (artist/era/occasion/tempo).
+export function fitScore(track, selection = {}) {
+  const { genres = [], langs = [], mood } = selection;
   let score = Math.min(6, Math.log10((track.playCount || 0) + 1)); // popularity, capped
   const hay = `${track.title} ${track.genre} ${track.sourceQuery}`.toLowerCase();
   genres.forEach(g => { if (hay.includes(g.toLowerCase().split(" ")[0])) score += 4; });
@@ -116,6 +118,7 @@ export function fitScore(track, { genres = [], langs = [], mood } = {}) {
   if (track.bpm) score += 1;
   if (track.duration >= 90 && track.duration <= 480) score += 1; // DJ-usable length
   if (track.duration > 900) score -= 4; // long mixes break the queue flow
+  score += briefTrackScore(track, selection.briefParsed || parseBrief(selection.brief || ""));
   return score;
 }
 

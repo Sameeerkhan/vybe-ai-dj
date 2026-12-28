@@ -29,13 +29,13 @@ export function endSeekTarget({ duration = 0, crossfadeSeconds = 8 } = {}) {
 // short for it, mirroring shouldFastMix). Full songs: at the
 // end-of-track crossfade window. Returns countdown + whether a mix is
 // already due at the new position.
-export function seekPlan({ elapsed = 0, duration = 0, bpm = null, fastMix = true, mixMode = null, mode = "Party", mood = null, mixAfterSeconds = 45, crossfadeSeconds = 8, trackId = "", setPosition = 0, previousStrategy = null, strategy = null } = {}) {
+export function seekPlan({ elapsed = 0, duration = 0, bpm = null, fastMix = true, mixMode = null, mode = "Party", mood = null, mixAfterSeconds = 45, crossfadeSeconds = 8, trackId = "", setPosition = 0, previousStrategy = null, strategy = null, brief = null } = {}) {
   const endMixAt = finite(duration) ? Math.max(0, duration - (crossfadeSeconds + 1)) : null;
   const resolvedMode = mixMode ? normalizeMixMode(mixMode) : (fastMix ? "quick" : "full");
   if (resolvedMode === "smart") {
     // Structural estimate only (no live energy at seek time); the brain
     // may hold longer at a peak or mix earlier on an energy dip.
-    const d = smartMixDecision({ elapsed, duration, bpm, mode, mood, crossfadeSeconds, trackId, setPosition, previousStrategy, strategy });
+    const d = smartMixDecision({ elapsed, duration, bpm, mode, mood, crossfadeSeconds, trackId, setPosition, previousStrategy, strategy, brief });
     return {
       mixAt: d.mixAt, bars: d.barsPlayed, tooShort: false, mixMode: "smart",
       state: d.state, reason: d.reason, strategy: d.strategy,
