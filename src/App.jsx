@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { sourceTracks } from "./audius.js";
-import { pickNextTrack, planCrossfade } from "./aiDj.js";
+import { sourceTracks, searchAudius } from "./audius.js";
+import { insertNext, appendToQueue, isInSet, pickReasoning } from "./queueOps.js";
+import { pickNextTrack, planCrossfade, defaultFastMix, shouldFastMix, planFastTransition } from "./aiDj.js";
+import { clampSeekTarget, endSeekTarget, seekPlan } from "./seek.js";
 import { sequenceTracks } from "./setSequencer.js";
 import {
   AudioLines, Play, Pause, SkipForward, SkipBack, Search, SlidersHorizontal,
   Sparkles, Headphones, Radio, Music2, Volume2, Waves, Disc3, Heart, Plus, X,
-  ChevronDown, Shuffle, Repeat2, Settings2, Clock3, Languages, Zap, Check, Info
+  ChevronDown, Shuffle, Repeat2, Settings2, Clock3, Languages, Zap, Check, Info, ListPlus, PlayCircle, FastForward
 } from "lucide-react";
 
 const DJS = [
@@ -47,11 +49,22 @@ export default function App() {
   const [treble,setTreble] = useState(50);
   const [filter,setFilter] = useState(100);
   const [echo,setEcho] = useState(0);
+  const [reverb,setReverb] = useState(0);
+  const [fastMix,setFastMix] = useState(true); // Party default; Chill -> full songs
+  const [mixAfter,setMixAfter] = useState(45);
+  const [deckTracks,setDeckTracks] = useState({A:null,B:null});
+  const [transition,setTransition] = useState(null);
+  const [fxLive,setFxLive] = useState({beat:-1,beatPulse:0,barsPlayed:0,nextMixIn:null,elapsed:0,trackDuration:0,levelA:0,levelB:0,gainA:1,gainB:0,rateA:1,rateB:1,filterA:22000,filterB:22000,echoWet:0,reverbWet:0,crossfadePct:null});
   const [volume,setVolume] = useState(82);
-  const [progress,setProgress] = useState(0);
+  const [scrub,setScrub] = useState(null); // seconds while dragging the seek bar
   const [status,setStatus] = useState("Sourcing tracks from Audius…");
   const [loading,setLoading] = useState(false);
   const [search,setSearch] = useState("");
+  const [favQuery,setFavQuery] = useState("");
+  const [favResults,setFavResults] = useState([]);
+  const [favSearching,setFavSearching] = useState(false);
+  const [favError,setFavError] = useState("");
+  const [favSearched,setFavSearched] = useState(false);
   const [soundCloudInput,setSoundCloudInput] = useState("https://soundcloud.com/aarush-ram/sets/bollywood-party-hits-party");
   const [soundCloudEmbed,setSoundCloudEmbed] = useState("");
   const [showSettings,setShowSettings] = useState(false);
@@ -67,6 +80,16 @@ export default function App() {
   const queueRef = useRef(queue);
   const tracksRef = useRef(tracks);
   const fadeStartedRef = useRef(false);
+  const transitionRef = useRef(null);
+  const fastMixRef = useRef(fastMix); const mixAfterRef = useRef(mixAfter);
+  const echoRef = useRef(echo); const reverbRef = useRef(reverb);
+  const crossfadeRef = useRef(crossfade);
+  const scrubRef = useRef(null);
+  useEffect(()=>{crossfadeRef.current=crossfade},[crossfade]);
+  useEffect(()=>{fastMixRef.current=fastMix},[fastMix]);
+  useEffect(()=>{mixAfterRef.current=mixAfter},[mixAfter]);
+  useEffect(()=>{echoRef.current=echo},[echo]);
+  useEffect(()=>{reverbRef.current=reverb},[reverb]);
 
   useEffect(()=>{activeRef.current=active},[active]);
   useEffect(()=>{queueRef.current=queue},[queue]);
@@ -93,16 +116,27 @@ export default function App() {
       const gainA=ctx.createGain(), gainB=ctx.createGain(), master=ctx.createGain();
       const low=ctx.createBiquadFilter(), high=ctx.createBiquadFilter(), lowpass=ctx.createBiquadFilter();
       const delay=ctx.createDelay(1), feedback=ctx.createGain(), wet=ctx.createGain(), dry=ctx.createGain();
+      const filterA=ctx.createBiquadFilter(), filterB=ctx.createBiquadFilter();
+      const analyserA=ctx.createAnalyser(), analyserB=ctx.createAnalyser();
+      analyserA.fftSize=256; analyserB.fftSize=256;
+      const convolver=ctx.createConvolver(), reverbWet=ctx.createGain();
+      const irLen=ctx.sampleRate*1.8, ir=ctx.createBuffer(2,irLen,ctx.sampleRate);
+      for(let ch=0;ch<2;ch++){const d=ir.getChannelData(ch);for(let i=0;i<irLen;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/irLen,2.6);}
+      convolver.buffer=ir; reverbWet.gain.value=0;
       low.type="lowshelf"; low.frequency.value=180; high.type="highshelf"; high.frequency.value=4500;
       lowpass.type="lowpass"; lowpass.frequency.value=22000; delay.delayTime.value=.28; feedback.gain.value=.18;
+      filterA.type="lowpass"; filterA.frequency.value=22000; filterB.type="lowpass"; filterB.frequency.value=22000;
       wet.gain.value=0; dry.gain.value=1;
       sourceA.connect(gainA); sourceB.connect(gainB);
-      gainA.connect(low); gainB.connect(low);
+      gainA.connect(filterA); gainB.connect(filterB);
+      gainA.connect(analyserA); gainB.connect(analyserB);
+      filterA.connect(low); filterB.connect(low);
       low.connect(high); high.connect(lowpass);
       lowpass.connect(dry); lowpass.connect(delay); delay.connect(feedback); feedback.connect(delay); delay.connect(wet);
-      dry.connect(master); wet.connect(master); master.connect(ctx.destination);
+      lowpass.connect(convolver); convolver.connect(reverbWet);
+      dry.connect(master); wet.connect(master); reverbWet.connect(master); master.connect(ctx.destination);
       gainA.gain.value=1; gainB.gain.value=0; master.gain.value=volume/100;
-      ctxRef.current=ctx; nodesRef.current={gainA,gainB,master,sourceA,sourceB,low,high,lowpass,delay,wet,dry,activeDeck:"A"};
+      ctxRef.current=ctx; nodesRef.current={gainA,gainB,master,sourceA,sourceB,low,high,lowpass,delay,wet,dry,filterA,filterB,analyserA,analyserB,reverbWet,activeDeck:"A"};
     }
     if (ctxRef.current.state==="suspended") await ctxRef.current.resume();
   }
@@ -112,9 +146,9 @@ export default function App() {
   }
   function updateFx(name, value) {
     const n=nodesRef.current; if(!ctxRef.current) return;
-    const map={bass:[-12,12],treble:[-12,12],filter:[300,22000],echo:[0,.42]};
+    const map={bass:[-12,12],treble:[-12,12],filter:[300,22000],echo:[0,.42],reverb:[0,.5]};
     const [min,max]=map[name] || [0,1]; const v=min+(max-min)*value/100;
-    const target=name==="bass"?n.low:name==="treble"?n.high:name==="filter"?n.lowpass:name==="echo"?n.wet:null;
+    const target=name==="bass"?n.low:name==="treble"?n.high:name==="filter"?n.lowpass:name==="echo"?n.wet:name==="reverb"?n.reverbWet:null;
     const param=name==="filter"?"frequency":"gain";
     if(target) target[param].setTargetAtTime(v,ctxRef.current.currentTime,.04);
   }
@@ -137,13 +171,16 @@ export default function App() {
       targetGain.gain.setValueAtTime(1,ctxRef.current.currentTime);
       otherGain.gain.setValueAtTime(0,ctxRef.current.currentTime);
       await target.play();
-      playedRef.current=[...playedRef.current.filter(id=>id!==track.id),track.id]; setActive(track.id); setPlaying(true); setProgress(0); setStatus(`Now mixing · ${track.title}`);
+      setDeckTracks(d=>({...d,[activeDeck]:track.id}));
+      [nodesRef.current.filterA,nodesRef.current.filterB].forEach(f=>{if(f)f.frequency.setTargetAtTime(22000,ctxRef.current.currentTime,.05);});
+      playedRef.current=[...playedRef.current.filter(id=>id!==track.id),track.id]; setActive(track.id); setPlaying(true); setScrub(null); scrubRef.current=null;
+      setFxLive(f=>({...f,elapsed:0,trackDuration:track.duration||0,nextMixIn:null})); setStatus(`Now mixing · ${track.title}`);
       fadeStartedRef.current=false;
     } catch(e) { setStatus(e.message || "Could not start playback"); notify("Tap play again to allow audio playback."); }
   }
   function stopAll() {
     [audioRef.current,nextAudioRef.current].forEach(a=>{a.pause();});
-    setPlaying(false); setProgress(0); setStatus("Paused");
+    setPlaying(false); setStatus("Paused");
     if(fadeTimer.current)clearInterval(fadeTimer.current);
   }
   function nextTrack() {
@@ -160,13 +197,82 @@ export default function App() {
     if(idx>=0){const t=tracksRef.current.find(x=>x.id===queueRef.current[idx]); if(t)playTrack(t);}
     else if(current)playTrack(current);
   }
-  function startAutoFade() {
-    if(!autoMix || fadeStartedRef.current || !current || !queueRef.current.length) return;
+
+  function liveElement() {
+    return nodesRef.current.activeDeck==="B" ? nextAudioRef.current : audioRef.current;
+  }
+  function seekBlocked() {
+    if (transitionRef.current || fadeStartedRef.current) { notify("Mix in progress — seek again once the transition lands."); return true; }
+    return false;
+  }
+  // Fast-forward / scrub the now-playing deck. Beat/bar estimate and the
+  // fast-mix countdown derive from currentTime, so they recompute from
+  // the new position automatically; seeking past the mix point mixes now.
+  function seekTo(rawTarget, { delta = null } = {}) {
+    const track = tracksRef.current.find(t=>t.id===activeRef.current);
+    const live = liveElement();
+    if (!track || !live || !live.src) { notify("Nothing playing to seek in yet."); return; }
+    if (seekBlocked()) return;
+    const duration = Number.isFinite(live.duration) && live.duration>0 ? live.duration : (track.duration||0);
+    const before = live.currentTime || 0;
+    const target = clampSeekTarget({ currentTime: before, delta: delta ?? 0, target: delta===null ? rawTarget : null, duration });
+    try { live.currentTime = target; } catch(e) { notify("This stream can't seek yet — try again in a moment."); return; }
+    setScrub(null);
+    const plan = seekPlan({ elapsed: target, duration, bpm: track.bpm, fastMix: fastMixRef.current, mixAfterSeconds: mixAfterRef.current, crossfadeSeconds: crossfadeRef.current });
+    setFxLive(f=>({...f,elapsed:target,trackDuration:duration,nextMixIn:playing?plan.nextMixIn:null,
+      beat:track.bpm?Math.floor(target*track.bpm/60)%4:-1, barsPlayed:track.bpm?Math.floor(target*track.bpm/60/4):0}));
+    const verb = target > before+1 ? "fast-forwarded" : target < before-1 ? "rewound" : "jumped";
+    if (plan.mixDue && playing && queueRef.current.length && autoMix) {
+      setAiReason(`AI: you ${verb} past the mix point — mixing into the next track now.`);
+      startAutoFade(fastMixRef.current);
+    } else if (plan.mixDue && playing && queueRef.current.length) {
+      setAiReason(`AI: you ${verb} to ${fmtTime(target)} — past the mix point, hit Skip to mix when ready (Auto Mix is off).`);
+    } else if (plan.nextMixIn !== null && playing && queueRef.current.length) {
+      setAiReason(`AI: you ${verb} to ${fmtTime(target)} — mixing in ${plan.nextMixIn}s.`);
+    } else {
+      setAiReason(`AI: you ${verb} to ${fmtTime(target)}${duration?` of ${fmtTime(duration)}`:""}.`);
+    }
+  }
+  function seekBy(seconds) { seekTo(null, { delta: seconds }); }
+  // End this track now: AI fast-transition into the next queued track
+  // (echo-out + filter sweep), even if Auto Mix is off. No queue: jump
+  // to just before the end so the track wraps up fast.
+  function skipToMix() {
+    const track = tracksRef.current.find(t=>t.id===activeRef.current);
+    const live = liveElement();
+    if (!track || !live || !live.src) { notify("Nothing playing yet."); return; }
+    if (seekBlocked()) return;
+    if (!queueRef.current.length) {
+      const duration = Number.isFinite(live.duration) && live.duration>0 ? live.duration : (track.duration||0);
+      const target = endSeekTarget({ duration, crossfadeSeconds: crossfadeRef.current });
+      if (target === null) { notify("Queue is empty and track length is still loading."); return; }
+      seekTo(target);
+      setAiReason("AI: ending this track — queue is empty, add tracks or generate a set to keep mixing.");
+      return;
+    }
+    if (!playing) { nextTrack(); return; } // paused: just start the next track
+    startAutoFade(true, true);
+    if (fadeStartedRef.current) setAiReason("AI: ending this track now — echoing out + filter sweep into the next track.");
+  }
+  // Keyboard: -> +10s, Shift+-> +30s, <- -10s (not while typing)
+  useEffect(()=>{
+    const onKey=(e)=>{
+      const el=e.target;
+      if (el && (el.tagName==="INPUT" || el.tagName==="TEXTAREA" || el.tagName==="SELECT" || el.isContentEditable)) return;
+      if (!activeRef.current) return;
+      if (e.key==="ArrowRight") { e.preventDefault(); seekBy(e.shiftKey?30:10); }
+      else if (e.key==="ArrowLeft") { e.preventDefault(); seekBy(-10); }
+    };
+    window.addEventListener("keydown",onKey);
+    return ()=>window.removeEventListener("keydown",onKey);
+  },[playing,autoMix,mode,crossfade,beatSync,current,transition]);
+  function startAutoFade(fast=false, force=false) {
+    if((!autoMix && !force) || fadeStartedRef.current || !activeRef.current || !queueRef.current.length) return;
     const a=audioRef.current, b=nextAudioRef.current;
     const activeDeck=nodesRef.current.activeDeck;
     const live=activeDeck==="A"?a:b;
     const remaining=(live.duration||0)-live.currentTime;
-    if(!Number.isFinite(remaining) || remaining>crossfade+1 || remaining<0) return;
+    if(!fast && (!Number.isFinite(remaining) || remaining>crossfade+1 || remaining<0)) return;
     fadeStartedRef.current=true;
     const [nextId,...rest]=queueRef.current;
     const next=tracksRef.current.find(t=>t.id===nextId);
@@ -177,20 +283,40 @@ export default function App() {
     const oldGain=activeDeck==="A"?nodesRef.current.gainA:nodesRef.current.gainB;
     target.src=next.url; target.currentTime=0; target.load();
     const activeTrack=tracksRef.current.find(t=>t.id===activeRef.current);
-    const plan=planCrossfade(activeTrack,next,{baseSeconds:crossfade,mode});
+    const barsPlayed=activeTrack?.bpm?Math.floor(live.currentTime/(60/activeTrack.bpm)/4):null;
+    const plan=fast?planFastTransition(activeTrack,next,{baseSeconds:crossfade,mode,barsPlayed})
+                   :planCrossfade(activeTrack,next,{baseSeconds:crossfade,mode});
     setAiReason(plan.reasoning);
     target.playbackRate=beatSync && (activeTrack?.bpmConfidence||0)>=0.45 && (next.bpmConfidence||0)>=0.45 ? plan.playbackRate : 1;
+    setDeckTracks(d=>({...d,[activeDeck==="A"?"B":"A"]:next.id}));
+    const tr={startedAt:performance.now(),durationMs:plan.seconds*1000,fast:!!plan.echoOut,fromBpm:activeTrack?.bpm||null,toBpm:next.bpm||null};
+    transitionRef.current=tr; setTransition(tr); // seek locks from here
     target.play().then(()=>{
       const now=ctxRef.current.currentTime, dur=plan.seconds;
+      const n=nodesRef.current;
       targetGain.gain.cancelScheduledValues(now); oldGain.gain.cancelScheduledValues(now);
       targetGain.gain.setValueAtTime(0,now); targetGain.gain.linearRampToValueAtTime(1,now+dur);
       oldGain.gain.setValueAtTime(1,now); oldGain.gain.linearRampToValueAtTime(0,now+dur);
+      if(plan.echoOut){ // AI echo-out + reverb tail + filter sweep, visible in FX panel
+        n.wet.gain.cancelScheduledValues(now); n.wet.gain.setValueAtTime(Math.max(n.wet.gain.value,.32),now);
+        n.wet.gain.linearRampToValueAtTime(echoRef.current/100*.42,now+dur+1.5);
+        if(n.reverbWet){n.reverbWet.gain.cancelScheduledValues(now);n.reverbWet.gain.setValueAtTime(Math.max(n.reverbWet.gain.value,.3),now);
+        n.reverbWet.gain.linearRampToValueAtTime(reverbRef.current/100*.5,now+dur+1.5);}
+        const outFilter=activeDeck==="A"?n.filterA:n.filterB, inFilter=activeDeck==="A"?n.filterB:n.filterA;
+        if(outFilter){outFilter.frequency.cancelScheduledValues(now);outFilter.frequency.setValueAtTime(22000,now);
+        outFilter.frequency.exponentialRampToValueAtTime(700,now+dur);}
+        if(inFilter){inFilter.frequency.cancelScheduledValues(now);inFilter.frequency.setValueAtTime(900,now);
+        inFilter.frequency.exponentialRampToValueAtTime(22000,now+dur);}
+      }
+      tr.startedAt=performance.now(); tr.durationMs=dur*1000;
       setTimeout(()=>{
         oldGain.gain.value=0;
+        [n.filterA,n.filterB].forEach(f=>{if(f)f.frequency.setTargetAtTime(22000,ctxRef.current.currentTime,.08);});
         nodesRef.current.activeDeck=activeDeck==="A"?"B":"A";
         setActive(next.id); setStatus(`Auto-mix transition · ${next.title}`); fadeStartedRef.current=false;
+        transitionRef.current=null; setTransition(null);
       },dur*1000);
-    }).catch(()=>{setQueue(q=>[next.id,...q]);fadeStartedRef.current=false;});
+    }).catch(()=>{setQueue(q=>[next.id,...q]);fadeStartedRef.current=false;transitionRef.current=null;setTransition(null);});
   }
 
   useEffect(()=>{
@@ -199,8 +325,10 @@ export default function App() {
       if(!a || !current) return;
       const activeDeck=nodesRef.current.activeDeck;
       const live=activeDeck==="A"?a:nextAudioRef.current;
-      setProgress(live.duration ? live.currentTime/live.duration*100 : 0);
-      if(live===a) startAutoFade();
+      const curTrack=tracksRef.current.find(t=>t.id===activeRef.current);
+      const fastCheck=shouldFastMix({elapsed:live.currentTime,duration:live.duration||0,bpm:curTrack?.bpm,fastMix:fastMixRef.current,mixAfterSeconds:mixAfterRef.current,crossfadeSeconds:crossfade});
+      if(autoMix && fastCheck.due && !fadeStartedRef.current && queueRef.current.length) startAutoFade(true);
+      else if(live===a) startAutoFade();
       else {
         const remaining=(live.duration||0)-live.currentTime;
         if(autoMix && remaining<=crossfade+1 && !fadeStartedRef.current) startAutoFade();
@@ -232,6 +360,54 @@ export default function App() {
     setQueue(old=>old.includes(track.id)?old:[...old,track.id]);
     notify(`Added "${track.title}" to queue`);
   }
+  // --- Search your favourite song & add it live, without stopping playback ---
+  useEffect(()=>{
+    const q=favQuery.trim();
+    if(q.length<2){setFavResults([]);setFavSearching(false);setFavError("");setFavSearched(false);return;}
+    setFavSearching(true);
+    const ctrl=new AbortController();
+    const timer=setTimeout(async()=>{
+      try{
+        const found=await searchAudius(q,12,ctrl.signal);
+        setFavResults(found); setFavError(""); setFavSearched(true);
+      }catch(e){
+        if(e.name!=="AbortError"){setFavResults([]);setFavSearched(true);
+          setFavError("Search failed — check your connection and try again.");}
+      }finally{ if(!ctrl.signal.aborted) setFavSearching(false); }
+    },400); // debounce
+    return ()=>{clearTimeout(timer);ctrl.abort();};
+  },[favQuery]);
+  function mergeTrack(track){
+    // Make sure queue playback can resolve the searched track.
+    if(!tracksRef.current.some(t=>t.id===track.id)){
+      tracksRef.current=[track,...tracksRef.current];
+      setTracks(old=>old.some(t=>t.id===track.id)?old:[track,...old]);
+    }
+  }
+  function applyQueue(next){ queueRef.current=next; setQueue(next); }
+  function favPlayNext(track){
+    mergeTrack(track);
+    if(track.id===activeRef.current){notify("That song is already playing.");return;}
+    applyQueue(insertNext(queueRef.current,track.id));
+    setAiReason(pickReasoning("play-next",track,current));
+    notify(`"${track.title}" will play next`);
+  }
+  function favAddToSet(track){
+    mergeTrack(track);
+    if(isInSet(queueRef.current,activeRef.current,track.id)){notify(`"${track.title}" is already in your set.`);return;}
+    applyQueue(appendToQueue(queueRef.current,track.id));
+    setAiReason(pickReasoning("add",track,current));
+    notify(`Added "${track.title}" to your set`);
+  }
+  function favMixNow(track){
+    mergeTrack(track);
+    if(track.id===activeRef.current){notify("That song is already playing.");return;}
+    if(!playing || !activeRef.current){ playTrack(track); setAiReason(pickReasoning("mix-now",track,current)); return; }
+    if(transitionRef.current){ favPlayNext(track); notify("Mix in progress — your pick is queued next instead."); return; }
+    applyQueue(insertNext(queueRef.current,track.id));
+    setAiReason(pickReasoning("mix-now",track,current));
+    startAutoFade(true,true); // AI fast-mixes into it right away
+  }
   async function generateSet() {
     const pool = await loadTracks();
     if(!pool.length){notify("No tracks found for this selection — try other genres.");return;}
@@ -240,14 +416,14 @@ export default function App() {
     const ordered = [];
     let cursor = null;
     const targetGuess = Math.max(1, Math.ceil(Number(duration)*60/210));
-    while (ordered.length < Math.min(top.length, targetGuess + 4)) {
+    while (ordered.length < Math.min(top.length, (fastMix?Math.ceil(Number(duration)*60/Math.max(25,mixAfter)):targetGuess) + 4)) {
       const pick = pickNextTrack(top, cursor, { mode, mood, genres, langs, playedIds: ordered.map(t=>t.id), recentArtists: ordered.slice(-2).map(t=>t.artist), progress: ordered.length/Math.max(1,targetGuess) });
       if (!pick) break;
       ordered.push(pick.track); cursor = pick.track;
       if (ordered.length === 2) setAiReason(pick.reasoning);
     }
     if (!ordered.length) ordered.push(...sequenceTracks(top, mode));
-    const avgSeconds = top.reduce((sum,t)=>sum+(t.duration||210),0)/Math.max(1,top.length);
+    const avgSeconds = fastMix ? mixAfter+crossfade : top.reduce((sum,t)=>sum+(t.duration||210),0)/Math.max(1,top.length);
     const targetCount = Math.max(1, Math.min(ordered.length, Math.ceil(Number(duration)*60/Math.max(60,avgSeconds))));
     const chosen = ordered.slice(0,targetCount);
     setQueue(chosen.map(t=>t.id));
@@ -271,6 +447,40 @@ export default function App() {
   }
   function clearLibrary(){if(playing)stopAll();setQueue([]);setActive(null);notify("Queue cleared.");}
   const queueTracks=queue.map(id=>tracks.find(t=>t.id===id)).filter(Boolean);
+  useEffect(()=>{
+    const id=setInterval(()=>{
+      const n=nodesRef.current, a=audioRef.current, b=nextAudioRef.current;
+      if(!a||!b) return;
+      const liveDeck=n.activeDeck||"A", live=liveDeck==="A"?a:b;
+      const curTrack=tracksRef.current.find(t=>t.id===activeRef.current);
+      const bpm=curTrack?.bpm||null;
+      const beatPos=bpm?live.currentTime*bpm/60:0;
+      const level=(an)=>{if(!an)return 0;const buf=new Uint8Array(an.fftSize);an.getByteTimeDomainData(buf);
+        let sum=0;for(const v of buf){const d=(v-128)/128;sum+=d*d;}return Math.min(1,Math.sqrt(sum/buf.length)*3.2);};
+      const tr=transitionRef.current;
+      const liveDuration=Number.isFinite(live.duration)&&live.duration>0?live.duration:(curTrack?.duration||0);
+      const plan=seekPlan({elapsed:live.currentTime||0,duration:liveDuration,bpm,fastMix:fastMixRef.current,mixAfterSeconds:mixAfterRef.current,crossfadeSeconds:crossfadeRef.current});
+      setFxLive({
+        beat:bpm?Math.floor(beatPos)%4:-1, beatPulse:bpm?Math.max(0,1-(beatPos%1)*3):0,
+        barsPlayed:bpm?Math.floor(beatPos/4):0,
+        nextMixIn:playing?plan.nextMixIn:null, elapsed:live.currentTime||0, trackDuration:liveDuration,
+        levelA:level(n.analyserA), levelB:level(n.analyserB),
+        gainA:n.gainA?n.gainA.gain.value:1, gainB:n.gainB?n.gainB.gain.value:0,
+        rateA:a.playbackRate, rateB:b.playbackRate,
+        filterA:n.filterA?n.filterA.frequency.value:22000, filterB:n.filterB?n.filterB.frequency.value:22000,
+        echoWet:n.wet?n.wet.gain.value:0, reverbWet:n.reverbWet?n.reverbWet.gain.value:0,
+        crossfadePct:tr?Math.min(100,(performance.now()-tr.startedAt)/tr.durationMs*100):null
+      });
+    },110);
+    return ()=>clearInterval(id);
+  },[playing]);
+  const deckTrackA=tracks.find(t=>t.id===deckTracks.A), deckTrackB=tracks.find(t=>t.id===deckTracks.B);
+  const seekDuration=fxLive.trackDuration||current?.duration||0;
+  const seekElapsed=scrub!==null?scrub:(fxLive.elapsed||0);
+  const seekPct=seekDuration?Math.min(100,seekElapsed/seekDuration*100):0;
+  const seekDisabled=!current||!!transition;
+  const commitScrub=()=>{ if(scrubRef.current===null) return; const v=scrubRef.current; scrubRef.current=null; seekTo(v); };
+  const liveDeck=nodesRef.current.activeDeck||"A";
 
   return <div className="app-shell">
     <audio ref={audioRef} preload="metadata" crossOrigin="anonymous" />
@@ -312,7 +522,7 @@ export default function App() {
         <div className="control-row">
           <label>MOOD<select value={mood} onChange={e=>setMood(e.target.value)}>{MOODS.map(x=><option>{x}</option>)}</select></label>
           <label>SET LENGTH<select value={duration} onChange={e=>setDuration(e.target.value)}>{["15","30","45","60","90","120"].map(x=><option value={x}>{x} MINUTES</option>)}</select></label>
-          <label>ENERGY MODE<div className="segmented">{MODES.map(x=><button className={mode===x?"active":""} onClick={()=>setMode(x)}>{x}</button>)}</div></label>
+          <label>ENERGY MODE<div className="segmented">{MODES.map(x=><button className={mode===x?"active":""} onClick={()=>{setMode(x);setFastMix(defaultFastMix(x));}}>{x}</button>)}</div></label>
         </div>
       </section>
 
@@ -329,7 +539,18 @@ export default function App() {
             <div className="deck-art"><div className="vinyl"><div className="vinyl-center"><AudioLines size={22}/></div></div><span className="deck-label">DECK A</span></div>
             <div className="track-info"><span className="now-playing">NOW PLAYING</span><h3>{current?.title||"Your next great set"}</h3><p>{current?.artist||"Generate a set — tracks are sourced for you"}</p><div className="track-meta"><span><Zap size={12}/> {current?.bpm?`${current.bpm} BPM · ${current.key||"Key —"}`:"BPM —"}</span><span><Radio size={12}/> {dj.style}</span></div></div>
           </div>
-          <div className="waveform"><div className="wave-label"><span>LIVE OUTPUT</span><span>{current?fmtTime((nodesRef.current.activeDeck==="A"?audioRef.current:nextAudioRef.current)?.currentTime||0):"0:00"} / {current?fmtTime((nodesRef.current.activeDeck==="A"?audioRef.current:nextAudioRef.current)?.duration||0):"0:00"}</span></div><div className="wave-bars">{Array.from({length:64},(_,i)=><i key={i} style={{height:`${12+Math.abs(Math.sin(i*2.4)*Math.cos(i*.41))*70}%`,opacity:i<progress/100*64?1:.35}}/>)}</div><div className="progress-line"><span style={{width:`${progress}%`}}/></div></div>
+          <div className="waveform"><div className="wave-label"><span>LIVE OUTPUT</span><span>{fmtTime(seekElapsed)} / {seekDuration?fmtTime(seekDuration):"--:--"}</span></div><div className="wave-bars">{Array.from({length:64},(_,i)=><i key={i} style={{height:`${12+Math.abs(Math.sin(i*2.4)*Math.cos(i*.41))*70}%`,opacity:i<seekPct/100*64?1:.35}}/>)}</div>
+            <input className="seek-bar" type="range" min="0" max="1000" aria-label="Seek within current song"
+              value={seekDuration?Math.round(seekElapsed/seekDuration*1000):0} disabled={seekDisabled||!seekDuration}
+              title={transition?"Seeking is locked during a mix transition":seekDuration?"Drag to scrub through the song":"Track length still loading"}
+              onChange={e=>{const v=Number(e.target.value)/1000*seekDuration; scrubRef.current=v; setScrub(v);}}
+              onPointerUp={commitScrub} onKeyUp={commitScrub} onBlur={commitScrub}/>
+            <div className="seek-controls">
+              <button onClick={()=>seekBy(10)} disabled={seekDisabled} title="Fast-forward 10 seconds (→ key)"><FastForward size={13}/> +10s</button>
+              <button onClick={()=>seekBy(30)} disabled={seekDisabled} title="Fast-forward 30 seconds (Shift+→)"><FastForward size={13}/> +30s</button>
+              <button className="skip-to-mix" onClick={skipToMix} disabled={seekDisabled} title="End this song now — AI mixes into the next track"><SkipForward size={13}/> SKIP TO MIX</button>
+              <span className="seek-hint">drag bar to scrub · → +10s · Shift+→ +30s</span>
+            </div></div>
           <div className="transport">
             <button className="transport-btn" onClick={previousTrack}><SkipBack size={18}/></button>
             <button className="play-btn" onClick={()=>playing?stopAll():current?playTrack(current,false):startSet()}>{playing?<Pause size={22} fill="currentColor"/>:<Play size={22} fill="currentColor"/>}</button>
@@ -337,18 +558,66 @@ export default function App() {
             <div className="transport-spacer"/>
             <label className="volume-control"><Volume2 size={15}/><input type="range" min="0" max="100" value={volume} onChange={e=>setMasterVolume(Number(e.target.value))}/></label>
             <button className={`auto-btn ${autoMix?"active":""}`} onClick={()=>setAutoMix(!autoMix)}><Waves size={14}/> AUTO MIX {autoMix?"ON":"OFF"}</button>
+            <button className={`auto-btn ${fastMix?"active":""}`} onClick={()=>setFastMix(!fastMix)} title="Mix to next song early instead of waiting for it to finish"><Zap size={14}/> FAST MIX {fastMix?`~${mixAfter}s`:"OFF"}</button>
           </div>
-          <div className="ai-reason"><Sparkles size={13}/> {aiReason}</div><div className="console-footer"><span><span className="tiny-dot"/> {status}</span><button onClick={()=>setShowSettings(!showSettings)}><SlidersHorizontal size={14}/> MIX SETTINGS</button></div>
+          <div className="ai-reason"><Sparkles size={13}/> {aiReason}</div>
+          <div className="fx-panel">
+            <div className="fx-head"><span><Waves size={13}/> LIVE FX — WHAT THE AI IS DOING</span>
+              <span className="beat-dots">{[0,1,2,3].map(i=><i key={i} className={fxLive.beat===i?"on":""} style={fxLive.beat===i?{transform:`scale(${1+fxLive.beatPulse*.7})`}:{}}/>)}</span>
+              <span>{current?.bpm?`${current.bpm} BPM · bar ${fxLive.barsPlayed+1}`:"BPM —"}{fastMix&&fxLive.nextMixIn!==null?` · next mix in ${fxLive.nextMixIn}s`:""}</span></div>
+            {[["A",deckTrackA,fxLive.levelA,fxLive.gainA,fxLive.rateA,fxLive.filterA],["B",deckTrackB,fxLive.levelB,fxLive.gainB,fxLive.rateB,fxLive.filterB]].map(([d,t,level,gain,rate,freq])=>
+              <div className={`fx-deck ${liveDeck===d&&playing?"live":""}`} key={d}>
+                <b>DECK {d}</b><span className="fx-deck-title">{t?t.title:"—"}</span>
+                <span>{t?.bpm?`${t.bpm} BPM`:"BPM —"}</span>
+                <span className={Math.abs(rate-1)>.005?"fx-on":""}>TEMPO {((rate-1)*100).toFixed(1)}%</span>
+                <span className={freq<18000?"fx-on":""}>FILTER {freq>=1000?`${(freq/1000).toFixed(1)}kHz`:`${Math.round(freq)}Hz`}</span>
+                <span className="fx-meter"><i style={{width:`${Math.round(level*100)}%`}}/></span>
+                <span>VOL {Math.round(gain*100)}%</span>
+              </div>)}
+            <div className="fx-crossfade"><span>{transition?`CROSSFADING${transition.fast?" · FAST MIX":""} ${transition.fromBpm||"—"}→${transition.toBpm||"—"} BPM`:"CROSSFADE"}</span>
+              <span className="fx-bar"><i style={{width:`${fxLive.crossfadePct||0}%`}}/></span>
+              <span>{fxLive.crossfadePct!==null?`${Math.round(fxLive.crossfadePct)}%`:"idle"}</span></div>
+            <div className="fx-badges">
+              <span className={fxLive.echoWet>.02?"on":""}>ECHO {Math.round(fxLive.echoWet/.42*100)}%</span>
+              <span className={fxLive.reverbWet>.02?"on":""}>REVERB {Math.round(fxLive.reverbWet/.5*100)}%</span>
+              <span className={filter<95?"on":""}>MASTER FILTER {filter}%</span>
+              <span className={bass!==50?"on":""}>BASS {bass-50>0?"+":""}{bass-50}</span>
+              <span className={treble!==50?"on":""}>TREBLE {treble-50>0?"+":""}{treble-50}</span>
+              <span className={beatSync?"on":""}>BEAT SYNC {beatSync?"ON":"OFF"}</span>
+              <span className={fastMix?"on":""}>{fastMix?`FAST MIX ~${mixAfter}s`:"FULL SONGS"}</span>
+            </div>
+          </div><div className="console-footer"><span><span className="tiny-dot"/> {status}</span><button onClick={()=>setShowSettings(!showSettings)}><SlidersHorizontal size={14}/> MIX SETTINGS</button></div>
           {showSettings&&<div className="settings-drawer"><div className="drawer-head">MIX SETTINGS <button onClick={()=>setShowSettings(false)}><X size={15}/></button></div><label>Crossfade duration <b>{crossfade}s</b><input type="range" min="2" max="16" value={crossfade} onChange={e=>setCrossfade(Number(e.target.value))}/></label>
+          <label className="fx-toggle"><span>Fast mix (mix early, don't wait for song to finish)</span><input type="checkbox" checked={fastMix} onChange={e=>setFastMix(e.target.checked)}/></label>
+          <label>Mix to next song after <b>~{mixAfter}s</b> (aligned to 8-bar phrase)<input type="range" min="20" max="90" step="5" value={mixAfter} disabled={!fastMix} onChange={e=>setMixAfter(Number(e.target.value))}/></label>
           <label className="fx-toggle"><span>Approximate tempo matching</span><input type="checkbox" checked={beatSync} onChange={e=>setBeatSync(e.target.checked)}/></label>
           <label>Bass <b>{bass-50>0?"+":""}{bass-50}</b><input type="range" min="0" max="100" value={bass} onChange={e=>{setBass(Number(e.target.value));updateFx("bass",Number(e.target.value));}}/></label>
           <label>Treble <b>{treble-50>0?"+":""}{treble-50}</b><input type="range" min="0" max="100" value={treble} onChange={e=>{setTreble(Number(e.target.value));updateFx("treble",Number(e.target.value));}}/></label>
           <label>Low-pass filter <b>{filter}%</b><input type="range" min="0" max="100" value={filter} onChange={e=>{setFilter(Number(e.target.value));updateFx("filter",Number(e.target.value));}}/></label>
           <label>Echo <b>{echo}%</b><input type="range" min="0" max="100" value={echo} onChange={e=>{setEcho(Number(e.target.value));updateFx("echo",Number(e.target.value));}}/></label>
+          <label>Reverb <b>{reverb}%</b><input type="range" min="0" max="100" value={reverb} onChange={e=>{setReverb(Number(e.target.value));updateFx("reverb",Number(e.target.value));}}/></label>
           <p>Tempo matching adjusts playback speed by up to ±6% using estimated BPM. This is not pitch-preserving time-stretching or a validated beat-grid sync. Use the conservative crossfade when estimates are uncertain.</p></div>}
         </div>
         <div className="library-panel">
           <div className="panel-header"><div><span className="step">05</span><h2>Sourced for you · Audius</h2></div><span className="track-count">{tracks.length} TRACKS</span></div>
+          <div className="fav-search">
+            <div className="sc-heading"><span><Heart size={14}/> SEARCH YOUR FAVOURITE SONG</span><small>ADD LIVE · NO SIGNUP</small></div>
+            <div className="search-box fav-input"><Search size={14}/><input value={favQuery} onChange={e=>setFavQuery(e.target.value)} placeholder="Song or artist name — e.g. Kesariya remix"/></div>
+            {favSearching&&<p className="fav-note">Searching Audius…</p>}
+            {favError&&<p className="fav-note fav-error">{favError}</p>}
+            {!favSearching&&favSearched&&!favError&&favResults.length===0&&<p className="fav-note">No matches on Audius — try adding "remix" or the artist name. Originals may only be on SoundCloud below.</p>}
+            <div className="fav-results">
+              {favResults.map(t=>{const inSet=isInSet(queue,active,t.id);return <div className="track-row fav-row" key={t.id}>
+                {t.artwork&&<img className="track-art" src={t.artwork} alt="" loading="lazy"/>}
+                <div className="track-main"><b>{t.title}{inSet&&<span className="in-set-badge">IN SET</span>}</b><span>{t.artist} · {t.genre} · {t.bpm?`${t.bpm} BPM · ${t.key||"key —"}`:"BPM —"} · {fmtTime(t.duration)}</span></div>
+                <div className="fav-actions">
+                  <button onClick={()=>favMixNow(t)} title="AI mixes into this song right now"><Zap size={12}/> MIX NOW</button>
+                  <button onClick={()=>favPlayNext(t)} title="Play right after the current song"><PlayCircle size={12}/> PLAY NEXT</button>
+                  <button onClick={()=>favAddToSet(t)} title="Append to the end of your set"><ListPlus size={12}/> ADD</button>
+                </div>
+              </div>;})}
+            </div>
+          </div>
           <button className="upload-zone" onClick={generateSet} disabled={loading}><Sparkles size={21}/><b>{loading?"SOURCING FROM AUDIUS...":"SOURCE TRACKS FOR MY SET"}</b><span>No uploads, no signup · open catalogue via Audius</span></button>
           <div className="library-toolbar"><div className="search-box"><Search size={14}/><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search sourced tracks"/></div><button onClick={clearLibrary} className="text-btn">CLEAR QUEUE</button></div>
           <div className="track-list">

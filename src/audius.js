@@ -118,14 +118,14 @@ export function fitScore(track, { genres = [], langs = [], mood } = {}) {
   return score;
 }
 
-async function fetchJson(url) {
-  const res = await fetch(url);
+async function fetchJson(url, signal) {
+  const res = await fetch(url, { signal });
   if (!res.ok) throw new Error(`Audius request failed (${res.status})`);
   return res.json();
 }
 
-export async function searchAudius(query, limit = 15) {
-  const data = await fetchJson(`${BASE}/tracks/search?query=${encodeURIComponent(query)}&limit=${limit}&${APP}`);
+export async function searchAudius(query, limit = 15, signal) {
+  const data = await fetchJson(`${BASE}/tracks/search?query=${encodeURIComponent(query)}&limit=${limit}&${APP}`, signal);
   return (data.data || []).map(t => normalizeTrack(t, query)).filter(Boolean);
 }
 

@@ -35,3 +35,38 @@ test('crossfade plan: close tempos blend longer, tempo sync within limits', () =
   assert.match(close.reasoning, /crossfading/);
   assert.ok(targetBpm({ mode:'Festival', mood:'High energy', progress:0.5 }) > targetBpm({ mode:'Chill', mood:'Romantic', progress:0.5 }));
 });
+
+import { defaultFastMix, fastMixPoint, shouldFastMix, planFastTransition } from '../src/aiDj.js';
+
+test('fast mix defaults: Party/Festival on, Chill full songs', () => {
+  assert.equal(defaultFastMix('Party'), true);
+  assert.equal(defaultFastMix('Festival'), true);
+  assert.equal(defaultFastMix('Chill'), false);
+});
+
+test('fast mix point aligns to 8-bar phrase after minimum play time', () => {
+  // 120 BPM: beat=0.5s, 32 beats=16s; min 45s -> 3 phrases = 48s, 24 bars
+  const p = fastMixPoint({ bpm: 120, minSeconds: 45 });
+  assert.equal(p.seconds, 48);
+  assert.equal(p.bars, 24);
+  // slider clamped 20-90, no BPM falls back to seconds
+  assert.equal(fastMixPoint({ bpm: null, minSeconds: 500 }).seconds, 90);
+  assert.equal(fastMixPoint({ bpm: null, minSeconds: 5 }).seconds, 20);
+});
+
+test('shouldFastMix fires at mix point, not before, not when off/short track', () => {
+  const base = { duration: 210, bpm: 120, fastMix: true, mixAfterSeconds: 45, crossfadeSeconds: 8 };
+  assert.equal(shouldFastMix({ ...base, elapsed: 47 }).due, false);
+  assert.equal(shouldFastMix({ ...base, elapsed: 48 }).due, true);
+  assert.equal(shouldFastMix({ ...base, elapsed: 100, fastMix: false }).due, false);
+  assert.equal(shouldFastMix({ ...base, elapsed: 48, duration: 52 }).due, false); // too short, end-fade handles
+});
+
+test('fast transition plan: echo-out, filter sweep, tighter fade, explains', () => {
+  const plan = planFastTransition(cur, { bpm: 126 }, { baseSeconds: 8, mode: 'Party', barsPlayed: 24 });
+  assert.equal(plan.echoOut, true);
+  assert.equal(plan.filterSweep, true);
+  assert.ok(plan.seconds <= 8);
+  assert.match(plan.reasoning, /fast mix — 24 bars played, echoing out/);
+  assert.match(plan.reasoning, /next track 126 BPM/);
+});

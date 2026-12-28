@@ -72,3 +72,48 @@ export function planCrossfade(current, next, { baseSeconds = 8, mode = "Party" }
     reasoning: `AI: crossfading over ${seconds}s${gap ? ` (${gap} BPM gap)` : ""}${rate !== 1 ? `, tempo-syncing next deck to ${(rate * 100).toFixed(1)}%` : ""}`
   };
 }
+
+// --- Fast mixing -------------------------------------------------------
+// Party/Festival default to fast mixing; Chill defaults to full songs.
+export function defaultFastMix(mode = "Party") {
+  return mode === "Party" || mode === "Festival";
+}
+
+// Musical mix point: first phrase boundary (default 32 beats = 8 bars)
+// at or after the minimum play time, so transitions land on the phrase
+// instead of mid-bar. Without BPM, fall back to the raw seconds.
+export function fastMixPoint({ bpm, minSeconds = 45, phraseBeats = 32 } = {}) {
+  const min = Math.min(90, Math.max(20, minSeconds || 45));
+  if (!bpm || bpm <= 0) return { seconds: min, bars: null, beats: null };
+  const phraseSeconds = (60 / bpm) * phraseBeats;
+  const phrases = Math.max(1, Math.ceil(min / phraseSeconds));
+  const beats = phrases * phraseBeats;
+  return { seconds: beats * 60 / bpm, bars: beats / 4, beats };
+}
+
+// Decide whether the AI should mix out now.
+export function shouldFastMix({ elapsed = 0, duration = 0, bpm, fastMix = true, mixAfterSeconds = 45, crossfadeSeconds = 8 } = {}) {
+  if (!fastMix) return { due: false, mixAt: null, barsPlayed: null };
+  const point = fastMixPoint({ bpm, minSeconds: mixAfterSeconds });
+  // If the track ends before/around the mix point, let the normal
+  // end-of-track crossfade handle it instead of cutting early.
+  if (duration && duration - point.seconds < crossfadeSeconds + 2) {
+    return { due: false, mixAt: point.seconds, barsPlayed: point.bars, tooShort: true };
+  }
+  return { due: elapsed >= point.seconds, mixAt: point.seconds, barsPlayed: point.bars };
+}
+
+// Fast transition plan: tighter crossfade + echo-out + filter sweep on
+// the outgoing deck, tempo sync as usual.
+export function planFastTransition(current, next, { baseSeconds = 8, mode = "Party", barsPlayed = null } = {}) {
+  const plan = planCrossfade(current, next, { baseSeconds: Math.min(baseSeconds, 6), mode });
+  const seconds = Math.min(8, Math.max(3, plan.seconds - 2));
+  const bars = barsPlayed ? `${barsPlayed} bars played, ` : "";
+  return {
+    ...plan,
+    seconds,
+    echoOut: true,
+    filterSweep: true,
+    reasoning: `AI: fast mix — ${bars}echoing out + filter sweep, crossfading ${seconds}s${next?.bpm ? `, next track ${next.bpm} BPM` : ""}${plan.playbackRate !== 1 ? `, tempo-sync ${(plan.playbackRate * 100).toFixed(1)}%` : ""}`
+  };
+}
