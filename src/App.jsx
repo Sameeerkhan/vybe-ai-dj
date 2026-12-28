@@ -3,6 +3,7 @@ import { sourceTracks, searchAllSources } from "./sources.js";
 import { insertNext, appendToQueue, isInSet, pickReasoning } from "./queueOps.js";
 import { pickNextTrack, planCrossfade, shouldFastMix, planFastTransition, smartMixDecision, planSmartTransition, defaultMixMode } from "./aiDj.js";
 import { clampSeekTarget, endSeekTarget, seekPlan } from "./seek.js";
+import { cuePoint, playedElapsed, effectiveDuration } from "./cue.js";
 import { sequenceTracks } from "./setSequencer.js";
 import { parseBrief, applyBriefToSelection } from "./brief.js";
 import {
@@ -54,6 +55,8 @@ export default function App() {
   const [mixMode,setMixMode] = useState(defaultMixMode()); // smart (default) | quick | full
   const [mixAfter,setMixAfter] = useState(45);
   const [deckTracks,setDeckTracks] = useState({A:null,B:null});
+  const [deckCues,setDeckCues] = useState({A:0,B:0}); // cue point (s) each deck was dropped at
+  const [lastCueStrategy,setLastCueStrategy] = useState(null);
   const [transition,setTransition] = useState(null);
   const [fxLive,setFxLive] = useState({beat:-1,beatPulse:0,barsPlayed:0,nextMixIn:null,mixState:null,mixReason:"",elapsed:0,trackDuration:0,levelA:0,levelB:0,gainA:1,gainB:0,rateA:1,rateB:1,filterA:22000,filterB:22000,echoWet:0,reverbWet:0,crossfadePct:null});
   const [volume,setVolume] = useState(82);
@@ -90,6 +93,9 @@ export default function App() {
   const echoRef = useRef(echo); const reverbRef = useRef(reverb);
   const crossfadeRef = useRef(crossfade);
   const scrubRef = useRef(null);
+  const cueOffsetRef = useRef(0); // where the live track was cued in (0 = from top)
+  const lastCueStrategyRef = useRef(null);
+  const preloadRef = useRef({trackId:null,cue:null,deck:null});
   useEffect(()=>{crossfadeRef.current=crossfade},[crossfade]);
   useEffect(()=>{mixModeRef.current=mixMode},[mixMode]);
   useEffect(()=>{modeRef.current=mode},[mode]);
@@ -182,6 +188,7 @@ export default function App() {
       otherGain.gain.setValueAtTime(0,ctxRef.current.currentTime);
       await target.play();
       setDeckTracks(d=>({...d,[activeDeck]:track.id}));
+      cueOffsetRef.current=0; setDeckCues(d=>({...d,[activeDeck]:0})); preloadRef.current={trackId:null,cue:null,deck:null};
       [nodesRef.current.filterA,nodesRef.current.filterB].forEach(f=>{if(f)f.frequency.setTargetAtTime(22000,ctxRef.current.currentTime,.05);});
       playedRef.current=[...playedRef.current.filter(id=>id!==track.id),track.id]; setActive(track.id); setPlaying(true); setScrub(null); scrubRef.current=null;
       setFxLive(f=>({...f,elapsed:0,trackDuration:track.duration||0,nextMixIn:null})); setStatus(`Now mixing · ${track.title}`);
@@ -234,6 +241,53 @@ export default function App() {
     if (transitionRef.current || fadeStartedRef.current) { notify("Mix in progress — seek again once the transition lands."); return true; }
     return false;
   }
+  // Cue point for an incoming track: land on its hook/drop like a real
+  // DJ instead of starting from 0:00 (Full Songs mode cues the top).
+  function cueFor(track, { setPosition = playedRef.current.length, previousCueStrategy = lastCueStrategyRef.current } = {}) {
+    return cuePoint({ track, mixMode: mixModeRef.current, mode: modeRef.current, mood: moodRef.current,
+      brief: briefRef.current, setPosition, previousCueStrategy });
+  }
+  // Seek an incoming (idle) deck to its cue point and wait until it is
+  // actually there. Streams that cannot seek fall back to the top.
+  function cueIncoming(el, cueSeconds) {
+    if (!cueSeconds || cueSeconds <= 0) return Promise.resolve({ ok:true, seconds:0 });
+    return new Promise((resolve)=>{
+      let done=false;
+      const finish=(ok)=>{ if(done) return; done=true; cleanup();
+        if(!ok){ try{ el.currentTime=0; }catch(e){} }
+        resolve({ ok, seconds: ok ? cueSeconds : 0 }); };
+      const timer=setTimeout(()=>finish(Math.abs((el.currentTime||0)-cueSeconds)<=2.5),1600);
+      const onSeeked=()=>{ if(Math.abs((el.currentTime||0)-cueSeconds)<=2.5) finish(true); };
+      const onMeta=()=>{ try{ el.currentTime=cueSeconds; }catch(e){ finish(false); } };
+      const cleanup=()=>{ clearTimeout(timer); el.removeEventListener("seeked",onSeeked); el.removeEventListener("loadedmetadata",onMeta); };
+      el.addEventListener("seeked",onSeeked);
+      if (Math.abs((el.currentTime||0)-cueSeconds)<=0.75 && el.readyState>=2) finish(true);
+      else if (el.readyState>=1) onMeta();
+      else el.addEventListener("loadedmetadata",onMeta);
+    });
+  }
+  // Preload + pre-cue the next queued track on the idle deck so the
+  // transition lands on its drop with no buffering gap.
+  function maybePreloadNext() {
+    if (!ctxRef.current || transitionRef.current || fadeStartedRef.current || !activeRef.current) return;
+    const nextId=queueRef.current[0]; if(!nextId) return;
+    const next=tracksRef.current.find(t=>t.id===nextId); if(!next) return;
+    const idleDeck=nodesRef.current.activeDeck==="A"?"B":"A";
+    const el=idleDeck==="A"?audioRef.current:nextAudioRef.current;
+    if(!el) return;
+    const cue=cueFor(next);
+    const pre=preloadRef.current;
+    if (pre.trackId===next.id && pre.deck===idleDeck && Math.abs((pre.cue||0)-cue.seconds)<0.6) return;
+    preloadRef.current={trackId:next.id,cue:cue.seconds,deck:idleDeck};
+    if (el.dataset.trackId!==next.id) { el.dataset.trackId=next.id; el.src=next.url; el.load(); }
+    el.playbackRate=1;
+    setDeckTracks(d=>({...d,[idleDeck]:next.id}));
+    setDeckCues(d=>({...d,[idleDeck]:cue.seconds}));
+    cueIncoming(el,cue.seconds).then(res=>{
+      if (preloadRef.current.trackId!==next.id) return;
+      if (!res.ok) setDeckCues(d=>({...d,[idleDeck]:0}));
+    });
+  }
   // Fast-forward / scrub the now-playing deck. Beat/bar estimate and the
   // fast-mix countdown derive from currentTime, so they recompute from
   // the new position automatically; seeking past the mix point mixes now.
@@ -247,8 +301,10 @@ export default function App() {
     const target = clampSeekTarget({ currentTime: before, delta: delta ?? 0, target: delta===null ? rawTarget : null, duration });
     try { live.currentTime = target; } catch(e) { notify("This stream can't seek yet — try again in a moment."); return; }
     setScrub(null);
-    energyRef.current={trackId:track.id,samples:[],lastSampleAt:0,lastElapsed:target}; smartStateRef.current=null;
-    const plan = seekPlan({ elapsed: target, duration, bpm: track.bpm, mixMode: mixModeRef.current, mode: modeRef.current, mood: moodRef.current, mixAfterSeconds: mixAfterRef.current, crossfadeSeconds: crossfadeRef.current, ...smartContext(track), brief: briefRef.current });
+    if (target < cueOffsetRef.current) cueOffsetRef.current = target; // rewound before the cue: played clock restarts here
+    const played = playedElapsed(target, cueOffsetRef.current);
+    energyRef.current={trackId:track.id,samples:[],lastSampleAt:0,lastElapsed:played}; smartStateRef.current=null;
+    const plan = seekPlan({ elapsed: played, duration: effectiveDuration(duration, cueOffsetRef.current), bpm: track.bpm, mixMode: mixModeRef.current, mode: modeRef.current, mood: moodRef.current, mixAfterSeconds: mixAfterRef.current, crossfadeSeconds: crossfadeRef.current, ...smartContext(track), brief: briefRef.current });
     setFxLive(f=>({...f,elapsed:target,trackDuration:duration,nextMixIn:playing?plan.nextMixIn:null,
       beat:track.bpm?Math.floor(target*track.bpm/60)%4:-1, barsPlayed:track.bpm?Math.floor(target*track.bpm/60/4):0}));
     const verb = target > before+1 ? "fast-forwarded" : target < before-1 ? "rewound" : "jumped";
@@ -296,7 +352,7 @@ export default function App() {
     window.addEventListener("keydown",onKey);
     return ()=>window.removeEventListener("keydown",onKey);
   },[playing,autoMix,mode,crossfade,beatSync,current,transition]);
-  function startAutoFade(kind=false, force=false) {
+  async function startAutoFade(kind=false, force=false) {
     const mixKind = kind===true ? "quick" : kind===false ? "full" : kind; // smart|quick|full
     const fast = mixKind!=="full";
     if((!autoMix && !force) || fadeStartedRef.current || !activeRef.current || !queueRef.current.length) return;
@@ -311,17 +367,31 @@ export default function App() {
     if(!next) return;
     setQueue(rest);
     const target=activeDeck==="A"?b:a;
+    const targetDeck=activeDeck==="A"?"B":"A";
     const targetGain=activeDeck==="A"?nodesRef.current.gainB:nodesRef.current.gainA;
     const oldGain=activeDeck==="A"?nodesRef.current.gainA:nodesRef.current.gainB;
-    target.src=next.url; target.currentTime=0; target.load();
     const activeTrack=tracksRef.current.find(t=>t.id===activeRef.current);
-    const barsPlayed=activeTrack?.bpm?Math.floor(live.currentTime/(60/activeTrack.bpm)/4):null;
+    // DJ cue: incoming track lands on its hook/drop, not 0:00 (Full
+    // Songs cues the top). Reuse the preloaded/pre-cued idle deck when
+    // it matches; otherwise load + seek now, before the fade starts.
+    const cue=cuePoint({ track:next, mixMode:mixKind, mode, mood, brief:briefRef.current,
+      setPosition:playedRef.current.length, previousCueStrategy:lastCueStrategyRef.current });
+    const pre=preloadRef.current;
+    if (!(pre.trackId===next.id && pre.deck===targetDeck && target.dataset.trackId===next.id)) {
+      target.dataset.trackId=next.id; target.src=next.url; target.load();
+    }
+    const cueResult=await cueIncoming(target,cue.seconds);
+    const cueSeconds=cueResult.seconds;
+    const barsPlayed=activeTrack?.bpm?Math.floor(playedElapsed(live.currentTime,cueOffsetRef.current)/(60/activeTrack.bpm)/4):null;
     const plan=mixKind==="smart"?planSmartTransition(activeTrack,next,{baseSeconds:crossfade,mode,mood,phase:smartDecisionRef.current?.phase,decisionReason:smartDecisionRef.current?.reason})
                    :mixKind==="quick"?planFastTransition(activeTrack,next,{baseSeconds:crossfade,mode,barsPlayed})
                    :planCrossfade(activeTrack,next,{baseSeconds:crossfade,mode});
-    setAiReason(plan.reasoning);
+    setAiReason(cueSeconds>0 ? `${plan.reasoning} · ${cue.reasoning.replace(/^AI: /,"")}`
+      : cue.seconds>0 ? `${plan.reasoning} · AI: this stream would not seek to the cue, so the next track starts from its intro.`
+      : plan.reasoning);
     target.playbackRate=beatSync && (activeTrack?.bpmConfidence||0)>=0.45 && (next.bpmConfidence||0)>=0.45 ? plan.playbackRate : 1;
-    setDeckTracks(d=>({...d,[activeDeck==="A"?"B":"A"]:next.id}));
+    setDeckTracks(d=>({...d,[targetDeck]:next.id}));
+    setDeckCues(d=>({...d,[targetDeck]:cueSeconds}));
     const tr={startedAt:performance.now(),durationMs:plan.seconds*1000,fast:mixKind==="quick",smart:mixKind==="smart",fromBpm:activeTrack?.bpm||null,toBpm:next.bpm||null};
     transitionRef.current=tr; setTransition(tr); // seek locks from here
     target.play().then(()=>{
@@ -345,8 +415,12 @@ export default function App() {
       setTimeout(()=>{
         oldGain.gain.value=0;
         [n.filterA,n.filterB].forEach(f=>{if(f)f.frequency.setTargetAtTime(22000,ctxRef.current.currentTime,.08);});
-        nodesRef.current.activeDeck=activeDeck==="A"?"B":"A";
-        setActive(next.id); setStatus(`Auto-mix transition · ${next.title}`); fadeStartedRef.current=false;
+        nodesRef.current.activeDeck=targetDeck;
+        cueOffsetRef.current=cueSeconds; // played clock starts at the cue
+        lastCueStrategyRef.current=cue.strategy; setLastCueStrategy(cue.strategy);
+        preloadRef.current={trackId:null,cue:null,deck:null};
+        playedRef.current=[...playedRef.current.filter(id=>id!==next.id),next.id];
+        setActive(next.id); setStatus(`Auto-mix transition · ${next.title}${cueSeconds>0?` · cued at ${fmtTime(cueSeconds)}`:""}`); fadeStartedRef.current=false;
         transitionRef.current=null; setTransition(null); energyRef.current={trackId:next.id,samples:[],lastSampleAt:0,lastElapsed:0}; smartStateRef.current=null;
       },dur*1000);
     }).catch(()=>{setQueue(q=>[next.id,...q]);fadeStartedRef.current=false;transitionRef.current=null;setTransition(null);});
@@ -360,13 +434,15 @@ export default function App() {
       const live=activeDeck==="A"?a:nextAudioRef.current;
       const curTrack=tracksRef.current.find(t=>t.id===activeRef.current);
       const liveDuration=Number.isFinite(live.duration)&&live.duration>0?live.duration:(curTrack?.duration||0);
+      const played=playedElapsed(live.currentTime,cueOffsetRef.current);
+      const effDuration=effectiveDuration(liveDuration,cueOffsetRef.current);
       if(autoMix && !fadeStartedRef.current && queueRef.current.length && mixModeRef.current==="quick") {
-        const fastCheck=shouldFastMix({elapsed:live.currentTime,duration:liveDuration,bpm:curTrack?.bpm,fastMix:true,mixAfterSeconds:mixAfterRef.current,crossfadeSeconds:crossfade});
+        const fastCheck=shouldFastMix({elapsed:played,duration:effDuration,bpm:curTrack?.bpm,fastMix:true,mixAfterSeconds:mixAfterRef.current,crossfadeSeconds:crossfade});
         if(fastCheck.due) { startAutoFade("quick"); return; }
       }
       if(autoMix && !fadeStartedRef.current && queueRef.current.length && mixModeRef.current==="smart") {
         const nextTrack=tracksRef.current.find(t=>t.id===queueRef.current[0]);
-        const decision=recordSmartDecision(curTrack, smartMixDecision({elapsed:live.currentTime,duration:liveDuration,bpm:curTrack?.bpm,mode:modeRef.current,mood:moodRef.current,crossfadeSeconds:crossfade,energySamples:energyRef.current.trackId===curTrack?.id?energyRef.current.samples:[],nextBpm:nextTrack?.bpm,...smartContext(curTrack), brief: briefRef.current}));
+        const decision=recordSmartDecision(curTrack, smartMixDecision({elapsed:played,duration:effDuration,bpm:curTrack?.bpm,mode:modeRef.current,mood:moodRef.current,crossfadeSeconds:crossfade,energySamples:energyRef.current.trackId===curTrack?.id?energyRef.current.samples:[],nextBpm:nextTrack?.bpm,...smartContext(curTrack), brief: briefRef.current}));
         if(decision.due) { startAutoFade("smart"); return; }
       }
       const remaining=liveDuration-live.currentTime;
@@ -493,6 +569,9 @@ export default function App() {
   }
   function clearLibrary(){if(playing)stopAll();setQueue([]);setActive(null);notify("Queue cleared.");}
   const queueTracks=queue.map(id=>tracks.find(t=>t.id===id)).filter(Boolean);
+  const queueCues=(()=>{ let prev=lastCueStrategy; return queueTracks.map((t,i)=>{
+    const c=cuePoint({track:t,mixMode,mode,mood,brief:briefParsed,setPosition:playedRef.current.length+i,previousCueStrategy:prev});
+    prev=c.strategy; return c; }); })();
   useEffect(()=>{
     const id=setInterval(()=>{
       const n=nodesRef.current, a=audioRef.current, b=nextAudioRef.current;
@@ -505,21 +584,24 @@ export default function App() {
         let sum=0;for(const v of buf){const d=(v-128)/128;sum+=d*d;}return Math.min(1,Math.sqrt(sum/buf.length)*3.2);};
       const tr=transitionRef.current;
       const liveDuration=Number.isFinite(live.duration)&&live.duration>0?live.duration:(curTrack?.duration||0);
+      const played=playedElapsed(live.currentTime||0,cueOffsetRef.current);
+      const effDuration=effectiveDuration(liveDuration,cueOffsetRef.current);
+      if(playing) maybePreloadNext(); // pre-cue incoming deck at its drop
       // Sample live analyser energy ~2x/sec for the smart-mix brain.
       const liveLevel=level(liveDeck==="A"?n.analyserA:n.analyserB);
       const er=energyRef.current;
       if(playing && curTrack && !tr) {
-        if(er.trackId!==curTrack.id || Math.abs((live.currentTime||0)-er.lastElapsed)>4) { er.trackId=curTrack.id; er.samples=[]; }
+        if(er.trackId!==curTrack.id || Math.abs(played-er.lastElapsed)>4) { er.trackId=curTrack.id; er.samples=[]; }
         if(performance.now()-er.lastSampleAt>=450) { er.lastSampleAt=performance.now();
-          er.samples.push({t:live.currentTime||0,level:liveLevel});
+          er.samples.push({t:played,level:liveLevel});
           if(er.samples.length>500) er.samples.splice(0,er.samples.length-500); }
-        er.lastElapsed=live.currentTime||0;
+        er.lastElapsed=played;
       }
-      let plan=seekPlan({elapsed:live.currentTime||0,duration:liveDuration,bpm,mixMode:mixModeRef.current,mode:modeRef.current,mood:moodRef.current,mixAfterSeconds:mixAfterRef.current,crossfadeSeconds:crossfadeRef.current,...smartContext(curTrack), brief: briefRef.current});
+      let plan=seekPlan({elapsed:played,duration:effDuration,bpm,mixMode:mixModeRef.current,mode:modeRef.current,mood:moodRef.current,mixAfterSeconds:mixAfterRef.current,crossfadeSeconds:crossfadeRef.current,...smartContext(curTrack), brief: briefRef.current});
       let mixState=null, mixReason="";
       if(mixModeRef.current==="smart" && curTrack) {
         const nextTrack=tracksRef.current.find(t=>t.id===queueRef.current[0]);
-        const decision=recordSmartDecision(curTrack, smartMixDecision({elapsed:live.currentTime||0,duration:liveDuration,bpm,mode:modeRef.current,mood:moodRef.current,crossfadeSeconds:crossfadeRef.current,energySamples:er.trackId===curTrack.id?er.samples:[],nextBpm:nextTrack?.bpm,...smartContext(curTrack), brief: briefRef.current}));
+        const decision=recordSmartDecision(curTrack, smartMixDecision({elapsed:played,duration:effDuration,bpm,mode:modeRef.current,mood:moodRef.current,crossfadeSeconds:crossfadeRef.current,energySamples:er.trackId===curTrack.id?er.samples:[],nextBpm:nextTrack?.bpm,...smartContext(curTrack), brief: briefRef.current}));
         mixState=decision.strategyLabel||decision.state; mixReason=decision.reason;
         plan={...plan,nextMixIn:decision.nextMixIn};
         if(playing && queueRef.current.length && !tr && smartStateRef.current!==`${decision.strategy}:${decision.state}`) {
@@ -609,7 +691,7 @@ export default function App() {
           <div className="panel-header"><div><span className="step">04</span><h2>Live DJ console</h2></div><span className={`status-pill ${playing?"is-live":""}`}><i/>{playing?"PLAYING":"STANDBY"}</span></div>
           <div className="deck-area">
             <div className="deck-art"><div className="vinyl"><div className="vinyl-center"><AudioLines size={22}/></div></div><span className="deck-label">DECK A</span></div>
-            <div className="track-info"><span className="now-playing">NOW PLAYING</span><h3>{current?.title||"Your next great set"}</h3><p>{current?.artist||"Generate a set — tracks are sourced for you"}</p><div className="track-meta"><span><Zap size={12}/> {current?.bpm?`${current.bpm} BPM · ${current.key||"Key —"}`:"BPM —"}</span><span><Radio size={12}/> {dj.style}</span></div></div>
+            <div className="track-info"><span className="now-playing">NOW PLAYING</span><h3>{current?.title||"Your next great set"}</h3><p>{current?.artist||"Generate a set — tracks are sourced for you"}</p><div className="track-meta"><span><Zap size={12}/> {current?.bpm?`${current.bpm} BPM · ${current.key||"Key —"}`:"BPM —"}</span><span><Radio size={12}/> {dj.style}</span>{deckCues[liveDeck]>0&&<span><Zap size={12}/> CUED AT {fmtTime(deckCues[liveDeck])}</span>}</div></div>
           </div>
           <div className="waveform"><div className="wave-label"><span>LIVE OUTPUT</span><span>{fmtTime(seekElapsed)} / {seekDuration?fmtTime(seekDuration):"--:--"}</span></div><div className="wave-bars">{Array.from({length:64},(_,i)=><i key={i} style={{height:`${12+Math.abs(Math.sin(i*2.4)*Math.cos(i*.41))*70}%`,opacity:i<seekPct/100*64?1:.35}}/>)}</div>
             <input className="seek-bar" type="range" min="0" max="1000" aria-label="Seek within current song"
@@ -645,6 +727,7 @@ export default function App() {
               <div className={`fx-deck ${liveDeck===d&&playing?"live":""}`} key={d}>
                 <b>DECK {d}</b><span className="fx-deck-title">{t?t.title:"—"}</span>
                 <span>{t?.bpm?`${t.bpm} BPM`:"BPM —"}</span>
+                {deckCues[d]>0&&<span className="fx-on" title="This deck was cued mid-track at its hook/drop">CUE {fmtTime(deckCues[d])}</span>}
                 <span className={Math.abs(rate-1)>.005?"fx-on":""}>TEMPO {((rate-1)*100).toFixed(1)}%</span>
                 <span className={freq<18000?"fx-on":""}>FILTER {freq>=1000?`${(freq/1000).toFixed(1)}kHz`:`${Math.round(freq)}Hz`}</span>
                 <span className="fx-meter"><i style={{width:`${Math.round(level*100)}%`}}/></span>
@@ -675,7 +758,7 @@ export default function App() {
             <span className={mixMode==="smart"?"on":""}>SMART MIX — AI reads the vibe like a real DJ</span>
             <span className={mixMode==="full"?"on":""}>FULL SONGS — mix at the end</span>
           </div>
-          <p>{mixMode==="smart"?"Smart Mix (default, ultra-smart): like a real DJ, it varies the move every track — sometimes the hook lands fully, sometimes a pre-hook twist, an early-chorus switch, or riding the second drop. Never the same move twice in a row, never a fixed timer, never waiting for the song to end.":mixMode==="quick"?"Quick Mix: mixes every fixed interval below (~30s), aligned to an 8-bar phrase.":"Full Songs: each track plays through, mixing at the end."}</p>
+          <p>{mixMode==="smart"?"Smart Mix (default, ultra-smart): like a real DJ, it varies the move every track — sometimes the hook lands fully, sometimes a pre-hook twist, an early-chorus switch, or riding the second drop. Never the same move twice in a row, never a fixed timer, never waiting for the song to end. Incoming tracks are cued mid-song at their hook/drop, not from 0:00.":mixMode==="quick"?"Quick Mix: mixes every fixed interval below (~30s), aligned to an 8-bar phrase. Incoming tracks are cued mid-song at their hook/drop, not from 0:00.":"Full Songs: each track plays through from the very top, mixing at the end."}</p>
           <label>Quick mix: mix to next song after <b>~{mixAfter}s</b><input type="range" min="20" max="90" step="5" value={mixAfter} disabled={mixMode!=="quick"} onChange={e=>setMixAfter(Number(e.target.value))}/></label>
           <label className="fx-toggle"><span>Approximate tempo matching</span><input type="checkbox" checked={beatSync} onChange={e=>setBeatSync(e.target.checked)}/></label>
           <label>Bass <b>{bass-50>0?"+":""}{bass-50}</b><input type="range" min="0" max="100" value={bass} onChange={e=>{setBass(Number(e.target.value));updateFx("bass",Number(e.target.value));}}/></label>
@@ -696,7 +779,7 @@ export default function App() {
             <div className="fav-results">
               {favResults.map(t=>{const inSet=isInSet(queue,active,t.id);return <div className="track-row fav-row" key={t.id}>
                 {t.artwork&&<img className="track-art" src={t.artwork} alt="" loading="lazy"/>}
-                <div className="track-main"><b>{t.title}{inSet&&<span className="in-set-badge">IN SET</span>}</b><span>{t.artist} · {t.genre} · {t.bpm?`${t.bpm} BPM · ${t.key||"key —"}`:"BPM —"} · {fmtTime(t.duration)} <span className="source-badge">{t.source||"Audius"}</span></span></div>
+                <div className="track-main"><b>{t.title}{inSet&&<span className="in-set-badge">IN SET</span>}</b><span>{t.artist} · {t.genre} · {t.bpm?`${t.bpm} BPM · ${t.key||"key —"}`:"BPM —"} · {fmtTime(t.duration)} <span className="source-badge">{t.source||"Audius"}</span>{mixMode!=="full"&&<span className="source-badge cue-badge" title="AI will cue this track mid-song at its hook/drop when mixing in">CUE {fmtTime(cuePoint({track:t,mixMode,mode,mood,brief:briefParsed,setPosition:playedRef.current.length+queue.length,previousCueStrategy:lastCueStrategy}).seconds)}</span>}</span></div>
                 <div className="fav-actions">
                   <button onClick={()=>favMixNow(t)} title="AI mixes into this song right now"><Zap size={12}/> MIX NOW</button>
                   <button onClick={()=>favPlayNext(t)} title="Play right after the current song"><PlayCircle size={12}/> PLAY NEXT</button>
@@ -714,7 +797,7 @@ export default function App() {
               <button className="add-queue" onClick={()=>addToQueue(t)} title="Add to queue"><Plus size={16}/></button>
             </div>)}
           </div>
-          <div className="queue-block"><div className="queue-title"><span><Repeat2 size={14}/> UP NEXT</span><b>{queue.length}</b></div>{queueTracks.slice(0,3).map((t,i)=><div className="queue-row" key={t.id}><span>{String(i+1).padStart(2,"0")}</span>{t.title}</div>)}{queue.length>3&&<small>+ {queue.length-3} more tracks</small>}{!queue.length&&<small>Generate a set or add tracks to the queue.</small>}<button className="start-set-btn" onClick={startSet}><Play size={14} fill="currentColor"/> PLAY MY SET</button></div>
+          <div className="queue-block"><div className="queue-title"><span><Repeat2 size={14}/> UP NEXT</span><b>{queue.length}</b></div>{queueTracks.slice(0,3).map((t,i)=><div className="queue-row" key={t.id}><span>{String(i+1).padStart(2,"0")}</span><span className="queue-title-text">{t.title}</span>{queueCues[i]?.seconds>0&&<span className="source-badge cue-badge" title={`AI cues this at its ${queueCues[i].label} when mixing in`}>CUE {fmtTime(queueCues[i].seconds)}</span>}</div>)}{queue.length>3&&<small>+ {queue.length-3} more tracks</small>}{!queue.length&&<small>Generate a set or add tracks to the queue.</small>}<button className="start-set-btn" onClick={startSet}><Play size={14} fill="currentColor"/> PLAY MY SET</button></div>
           <div className="soundcloud-box"><div className="sc-heading"><span><Radio size={14}/> SOUNDCLOUD PLAYER</span><small>OFFICIAL EMBED</small></div><div className="sc-input-row"><input value={soundCloudInput} onChange={e=>setSoundCloudInput(e.target.value)} placeholder="Paste a public SoundCloud track / playlist URL"/><button onClick={loadSoundCloud}>LOAD</button></div>{soundCloudEmbed?<iframe title="SoundCloud official player" width="100%" height="166" scrolling="no" frameBorder="0" allow="autoplay" src={soundCloudEmbed}/>:<p>Paste a public SoundCloud link to play it in the official embedded player. SoundCloud widget audio remains separate from the two-deck local mixing engine.</p>}</div>
         </div>
       </section>
